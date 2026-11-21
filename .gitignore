@@ -1,0 +1,72 @@
+
+# Secretos y credenciales locales
+Privilegios.txt
+.env
+.env.*
+!.env.example
+**/appsettings.Local.json
+**/appsettings.*.Local.json
+**/appsettings.Private.json
+**/secrets.json
+**/secrets/
+**/secrets.*
+*.pfx
+*.p12
+*.key
+*.pem
+*.jks
+*.keystore
+*.cer
+*.crt
+*.csr
+
+# Registros y depuración locales
+*.log
+logs/
+crashdumps/
+*.tmp
+*.trx
+*.dmp
+*.dump
+*.pgdump
+*.backup
+*.bak
+*.sql.gz
+~$*
+
+# Dependencias y compilación
+node_modules/
+dist/
+build/
+bin/
+obj/
+TestResults/
+artifacts/
+
+# Archivos locales de herramientas
+.vscode/
+.vs/
+.idea/
+*.user
+*.suo
+
+# Informes, diagnósticos y material interno de desarrollo
+/reports/
+/Auditoria_*.txt
+/Auditoria_*_TFG.ps1
+/Prueba_Minimo_Privilegio_TFG*.ps1
+/Revision_*_TFG.ps1
+/Verificacion_Funcional_Clientes_TFG.ps1
+/scripts/Diagnose-Development*.ps1
+/scripts/Grant-DevelopmentCustomerPrivileges.ps1
+/scripts/Restore-Development*Privileges.sql
+# Diagnósticos particulares de verificaciones anteriores; se conservan solo en local.
+/scripts/Diagnose-InstallationHttps.ps1
+/scripts/Diagnose-PostgresResources.ps1
+/scripts/Diagnose-ProvisioningCleanup.ps1
+/scripts/Stop-IdentifiedProvisioningPsql.ps1
+/scripts/Stop-IdentifiedTemporaryPostgres.ps1
+/AGENTS.md
+/docs/PROMPT_INICIAL_CODEX.md
+/.codex/
+/workflow/
