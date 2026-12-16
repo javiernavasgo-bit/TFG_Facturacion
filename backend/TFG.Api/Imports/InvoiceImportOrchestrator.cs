@@ -3,6 +3,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using TFG.Application.Authorization;
+using TFG.Application.BillingRules;
 using TFG.Application.Imports;
 using TFG.Domain.Entities;
 using TFG.Infrastructure.Persistence;
@@ -37,7 +38,8 @@ public sealed class InvoiceImportOrchestrator(
         Guid billingRuleVersionId, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(file);
-        if (access.OrganizationId is not { } organizationId || access.MembershipId is not { } membershipId)
+        if (access.UserId == Guid.Empty || access.OrganizationId is not { } organizationId
+            || access.MembershipId is not { } membershipId)
             throw new UnauthorizedAccessException("La importación requiere una membresía validada por el middleware.");
 
         var normalizedExtension = extension?.Trim().ToLowerInvariant();
@@ -57,6 +59,7 @@ public sealed class InvoiceImportOrchestrator(
             db.ImportBatches.Add(new ImportBatch
             {
                 Id = batchId, OrganizationId = organizationId, InitiatedByMembershipId = membershipId,
+                InitiatedByUserId = access.UserId,
                 ReceivedAt = receivedAt, FileName = safeName, FileFormat = format,
                 Status = ImportBatchStatus.Received
             });
@@ -208,8 +211,9 @@ public sealed class InvoiceImportOrchestrator(
             }
 
             var issuer = await db.Organizations.SingleAsync(x => x.Id == organizationId, ct);
-            var ruleVersion = await db.BillingRuleVersions.SingleAsync(x => x.Id == validated.BillingRuleVersionId
-                && x.OrganizationId == organizationId, ct);
+            var ruleVersions = db.BillingRuleVersions.Where(x => x.Id == validated.BillingRuleVersionId
+                && x.OrganizationId == organizationId);
+            var ruleVersion = await (db.Database.IsRelational() ? ruleVersions.AsNoTracking() : ruleVersions).SingleAsync(ct);
             var calculation = validated.Calculation!;
             var invoice = BuildDraft(organizationId, customer, issuer, validated, calculation, clock.GetUtcNow());
             // Guarda primero la factura para que el UPDATE del resultado cumpla la clave foránea.
@@ -221,7 +225,20 @@ public sealed class InvoiceImportOrchestrator(
             if (!await TryTransitionToTerminalAsync(db, result, importBatch, ImportResultStatus.Processed,
                     invoiceId: invoice.Id, cancellationToken: ct))
                 throw new InvalidOperationException("El resultado ya alcanzó un estado terminal.");
-            ruleVersion.IsLocked = true;
+            if (db.Database.IsRelational())
+            {
+                // El repositorio comparte este contexto y actualiza solo versiones aún no bloqueadas.
+                var marked = await services.GetRequiredService<IBillingRuleVersionRepository>()
+                    .MarkUsedAsync(organizationId, ruleVersion.Id, ct);
+                if (!marked && !await db.BillingRuleVersions.AsNoTracking().AnyAsync(x =>
+                    x.OrganizationId == organizationId && x.Id == ruleVersion.Id && x.IsLocked, ct))
+                    throw new InvalidOperationException("No se pudo confirmar la versión fiscal utilizada.");
+            }
+            else
+            {
+                // InMemory no admite ExecuteUpdate; conserva el guardado mediante seguimiento.
+                ruleVersion.IsLocked = true;
+            }
             db.ImportedInvoiceFingerprints.Add(new ImportedInvoiceFingerprint
             {
                 Id = Guid.NewGuid(), OrganizationId = organizationId,

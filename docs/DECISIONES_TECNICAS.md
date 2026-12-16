@@ -1,5 +1,31 @@
 # Registro de decisiones técnicas
 
+## Lectura de las evidencias históricas (integración 2026-12-16)
+
+Los apartados fechados describen el estado de aquella revisión, no el estado actual de una base de datos. La publicación integrada contiene 17 migraciones y las pruebas de historial, canonicalización, auditoría, facturas e importación concurrente. Los resultados del desarrollo y de la instalación pública anterior no se atribuyen automáticamente a esta integración. Las nuevas comprobaciones y sus límites se indican en el README. No se consulta ni actualiza la base habitual durante esta integración.
+
+## Registro histórico del desarrollo posterior
+
+## RF09-3A — Sellado de facturas y relaciones (2026-11-24)
+
+- **Decisión aprobada:** sellar las facturas al emitirlas y las relaciones al crearlas, mediante los contratos existentes `Invoice`, `RectificationRelation` y `Cancellation` v1. Una rectificativa permanece sin sello de factura mientras sea borrador; su relación ya está sellada. Anular no modifica el documento original.
+- **Motivo y alternativa:** se utiliza un auxiliar explícito en los puntos de consolidación, sin ampliar el interceptor de auditoría ni añadir transacciones. Este auxiliar no consulta ni persiste; rechaza sobrescribir un sello. Los instantes nuevos se asignan en UTC y microsegundos antes de calcular la huella.
+- **Persistencia:** la migración 17, `20261124125202_AddInvoiceIntegrity`, añade dos campos anulables a cada entidad, sin valores predeterminados ni backfill. Los CHECK validan pares y excluyen sellos de borradores. Los triggers exigen evidencia al insertar emitidas, transformar borradores en emitidas e insertar relaciones. Una emitida histórica no exige backfill; los triggers previos siguen prohibiendo sus modificaciones y las de relaciones, incluidos los sellos.
+- **Seguridad y compatibilidad:** no cambian políticas, FORCE RLS, privilegios runtime, RLS-02, contratos canónicos ni deduplicación. No hay funciones SECURITY DEFINER. La base de datos verifica presencia/formato, no recalcula SHA-256. El hash no es una firma electrónica ni una garantía jurídica autónoma.
+- **Requisitos y evidencia:** RF-04, RF-05, RF-09 y RNF-03/RNF-04. La implementación y sus pruebas PostgreSQL están preparadas; la ejecución relacional está pendiente porque CIM deniega la identificación de procesos en el entorno de Codex. La matriz distingue la evidencia ejecutada de esa validación pendiente.
+- **Despliegue:** no se ha aplicado esta migración a la base habitual. Deben completarse las campañas aisladas y autorizar por separado copia y actualización, con la API detenida y una versión compatible preparada. RF09-3B queda fuera de esta fase.
+
+## RF09-2 — Sellado de eventos de auditoría (2026-11-24)
+
+- **Decisión aprobada:** sellar los nuevos `AuditEvent` mediante el contrato `FacturaFlow.RF09.Audit` v1 y SHA-256. El interceptor se registra incondicionalmente al final de `ApplicationDbContext.OnConfiguring`, comparte la rutina síncrona/asíncrona, detecta cambios y rechaza identificadores temporales antes de normalizar la fecha a UTC y microsegundos. No se atribuye prioridad absoluta frente a extensiones futuras.
+- **Motivo y alternativas:** un servicio explícito podría omitirse; un cálculo anterior a `base.SaveChanges` precedería a los interceptores existentes. El registro central cubre también los contextos construidos manualmente, sin conexiones ni transacciones adicionales.
+- **Persistencia:** la migración 16, `20261124083217_AddAuditEventIntegrity`, añade versión y huella opcionales, sin valores predeterminados ni backfill. `CK_AuditEvent_Integrity` conserva históricos con ambos campos nulos; `TR_AuditEvent_RequireIntegrity` exige evidencia v1 en inserciones nuevas y rechaza con SQLSTATE 23514. La función usa seguridad del invocador y no recalcula SHA-256. El trigger append-only, RLS-02 y los privilegios runtime se mantienen.
+- **Consecuencias:** los históricos no adquieren cobertura criptográfica. Un hash de formato válido pero incorrecto puede superar la validación SQL; la correspondencia exige recomputación. No se implementan una firma, una cadena ni una garantía jurídica. `Down` elimina las columnas y pierde las huellas almacenadas.
+- **Despliegue:** requiere coordinar la parada de la API antigua, la migración y el arranque del backend actualizado. No ejecutar el modelo nuevo contra el esquema de 15 migraciones. No se autoriza aplicar la 16 a la base habitual en esta fase.
+- **Requisitos afectados:** RF-09, RNF-04 y regresión de RF-02/RNF-02. No cambia la canonicalización de deduplicación ni incorpora sellos de facturas, relaciones o importaciones.
+- **Evidencias:** RF09-2A superó 32 pruebas nuevas dentro de 348 sin PostgreSQL. RF09-2B confirma compilación sin errores/advertencias, sintaxis PowerShell 5.1 y coincidencia modelo/snapshot con EF Tools 10.0.13. Las campañas finales aisladas superan auditoría 1/1 (escenarios agrupados), RLS 28/28, PG-CAN 4/4 e histórica 1/1, sin fallos ni omisiones. El preflight supera sus tres etapas: lectura, aplicación de 16 migraciones y repetición sin pendientes. Se comparan exactamente las 50 políticas antes/después de 15→16; los siete tipos de evento existentes tienen huella recomputable. Los seis clústeres utilizados, incluida una primera ejecución de auditoría repetida al ampliar esa comparación, se detuvieron y eliminaron. Los TRX y el informe saneado se referencian en la matriz; esa repetición no se suma al total final.
+- **Compatibilidad histórica:** el ensayo 14→15 fija ambas llamadas de avance a la migración 15 y utiliza un inventario independiente de la última versión.
+
 Añade aquí las decisiones aprobadas durante el desarrollo.
 
 Formato:

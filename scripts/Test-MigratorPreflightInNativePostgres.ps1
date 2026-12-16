@@ -5,8 +5,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# By default this script runs only the read-only preflight. With -ApplyMigrations
-# it applies and verifies the official migrations solely on its own temporary cluster.
+# Por defecto, este script solo ejecuta el preflight de lectura. Con -ApplyMigrations
+# aplica y verifica las migraciones oficiales exclusivamente en su propio clúster temporal.
 $repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $migratorDll = Join-Path $repositoryRoot 'backend\TFG.Migrator\bin\Debug\net10.0\TFG.Migrator.dll'
 $postgresBin = Join-Path $env:ProgramFiles 'PostgreSQL\17\bin'
@@ -97,8 +97,8 @@ function Get-VerifiedTemporaryPostmaster {
         throw 'La línea de comandos del proceso no identifica el directorio temporal.'
     }
 
-    # Keep a process handle for this exact process so cleanup can wait for its exit
-    # without terminating a different process if Windows later reuses the PID.
+    # Se conserva un handle de este proceso concreto para esperar su finalización durante la limpieza
+    # sin terminar otro proceso si Windows reutiliza después el PID.
     $processHandle = [Diagnostics.Process]::GetProcessById($serverPid)
     $cimProcessAgain = Get-CimInstance Win32_Process -Filter "ProcessId = $serverPid"
     if ($null -eq $cimProcessAgain -or
@@ -205,9 +205,9 @@ function Get-TemporaryPortListeners {
                 $_.Exception.Message -like '*No MSFT_NetTCPConnection objects found*'))
     })
     if ($unexpectedErrors.Count -gt 0) {
-        # Get-NetTCPConnection can report a normal empty result as ObjectNotFound
-        # on Windows PowerShell 5.1. Fall back to the read-only IPGlobalProperties
-        # table to distinguish that case from an unavailable listener query.
+        # Get-NetTCPConnection puede comunicar un resultado vacío normal como ObjectNotFound
+        # en Windows PowerShell 5.1. En ese caso se consulta la tabla de solo lectura de IPGlobalProperties
+        # para distinguirlo de una consulta de listeners que no está disponible.
         try {
             $endpoints = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
                 Where-Object { $_.Port -eq $Port } | ForEach-Object {
@@ -280,8 +280,8 @@ function Read-RedirectedText {
         return $utf8.GetString($bytes, $offset, $bytes.Length - $offset)
     }
     catch [Text.DecoderFallbackException] {
-        # .NET normally redirects Console output as UTF-8. If the process inherited
-        # a legacy Windows code page, decode explicitly using ANSI then OEM.
+        # .NET normalmente redirige la salida de Console en UTF-8. Si el proceso ha heredado
+        # una página de códigos antigua de Windows, se descodifica explícitamente con ANSI y después con OEM.
         $codePages = @(
             [Text.Encoding]::Default.CodePage,
             [Globalization.CultureInfo]::CurrentCulture.TextInfo.OEMCodePage
@@ -304,7 +304,7 @@ function Read-RedirectedText {
                 }
             }
             catch [Text.DecoderFallbackException] {
-                # Try the next Windows code page.
+                # Se prueba la siguiente página de códigos de Windows.
             }
         }
         if ($null -ne $firstFallback) { return $firstFallback }
@@ -315,8 +315,8 @@ function Read-RedirectedText {
 function Get-MigrationAppliedIds {
     param([Parameter(Mandatory = $true)][string] $Text)
 
-    # Accept the correct accented character or one/two encoding replacement
-    # characters, but require the complete applied-record line and ASCII token.
+    # Se acepta el carácter acentuado correcto o uno o dos caracteres de sustitución por codificación,
+    # pero se exige la línea completa del registro aplicado y el token ASCII.
     $pattern = '(?m)^Migraci[^\r\n]{0,2}n aplicada: (?<id>[^\r\n]+)\.\r?$'
     $lineMatches = [regex]::Matches($Text, $pattern)
     foreach ($match in $lineMatches) {
@@ -357,8 +357,8 @@ function Test-MigrationAttemptOutput {
         [Parameter(Mandatory = $true)][string] $MigrationId
     )
 
-    # Match the ASCII action and migration identifier; the intervening Spanish
-    # word may contain a character altered by a legacy console encoding.
+    # Se busca la acción ASCII y el identificador de migración; la palabra intermedia en español
+    # puede contener un carácter alterado por una codificación antigua de la consola.
     $pattern = '(?m)^Aplicando [^\r\n]*' + [regex]::Escape($MigrationId) + '\.\r?$'
     return [regex]::IsMatch($Text, $pattern)
 }
@@ -376,9 +376,9 @@ function Normalize-MigratorOutput {
 function Invoke-TemporarySqlScalar {
     param([Parameter(Mandatory = $true)][string] $Query)
 
-    # Feed SQL through stdin instead of --command. This keeps quoted PostgreSQL
-    # identifiers (for example public."__EFMigrationsHistory") intact under
-    # Windows PowerShell 5.1 native argument marshalling.
+    # El SQL se envía por stdin en lugar de --command. Así se conservan los identificadores
+    # entrecomillados de PostgreSQL (por ejemplo, public."__EFMigrationsHistory") al pasar
+    # argumentos a procesos nativos desde Windows PowerShell 5.1.
     $output = $Query | & $psql -X --no-password --tuples-only --no-align --set ON_ERROR_STOP=1 --host 127.0.0.1 --port $temporaryPort --username postgres --dbname $testDatabase
     if ($LASTEXITCODE -ne 0) {
         throw 'Falló una comprobación SQL de la base temporal.'
@@ -433,7 +433,7 @@ try {
     $dataDirectory = Join-Path $clusterDirectory 'data'
     $adminPasswordFile = Join-Path $clusterDirectory 'initdb-password.tmp'
 
-    # Protect temporary credentials and cluster files from inherited directory ACLs.
+    # Se protegen las credenciales temporales y los archivos del clúster frente a las ACL heredadas del directorio.
     $directorySecurity = New-Object System.Security.AccessControl.DirectorySecurity
     $directorySecurity.SetAccessRuleProtection($true, $false)
     $currentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -542,7 +542,7 @@ try {
         $actualDataDirectoryNormalized = [IO.Path]::GetFullPath($actualDataDirectory).TrimEnd([char[]]@('\', '/'))
     }
     catch {
-        # Keep the field as returned so the mismatch can be reported below.
+        # Se conserva el campo tal como se recibe para poder informar de la discrepancia más adelante.
     }
 
     $serverAddressParts = $identityFields[2].Split([char[]]@('/'))
@@ -620,10 +620,10 @@ GRANT USAGE ON SCHEMA public TO tfg_runtime;
     $env:TFG_MIGRATOR_EFFECTIVE_ROLE = 'tfg_owner'
     $env:TFG_RLS_TEST_MIGRATOR_PASSWORD = $migratorPassword
 
-    # Capture native stdout/stderr to protected files. In Windows PowerShell 5.1,
-    # redirecting a native stderr stream with 2>&1 can produce NativeCommandError
-    # records that become terminating errors under ErrorActionPreference=Stop.
-    # Do not invoke dotnet test or any PostgreSQL/RLS integration-test launcher.
+    # La salida nativa stdout/stderr se captura en archivos protegidos. En Windows PowerShell 5.1,
+    # redirigir stderr de un proceso nativo con 2>&1 puede generar registros NativeCommandError
+    # que se convierten en errores de terminación con ErrorActionPreference=Stop.
+    # No se ejecuta dotnet test ni ningún lanzador de pruebas de integración PostgreSQL/RLS.
     $preflightStdoutFile = Join-Path $clusterDirectory 'migrator-preflight.stdout.tmp'
     $preflightStderrFile = Join-Path $clusterDirectory 'migrator-preflight.stderr.tmp'
     $dotnetCommand = Get-Command dotnet.exe -ErrorAction Stop
@@ -654,8 +654,8 @@ GRANT USAGE ON SCHEMA public TO tfg_runtime;
     }
 
     $combinedPreflightOutput = $safeStdout + [Environment]::NewLine + $safeStderr
-    # Normalize only presentation differences. Keep a full-message comparison so
-    # unexpected diagnostics (including PREFLIGHT NO APTO) cannot pass alongside it.
+    # Solo se normalizan diferencias de presentación. Se compara el mensaje completo para que
+    # ningún diagnóstico inesperado (incluido PREFLIGHT NO APTO) pase inadvertido junto al esperado.
     $normalizedPreflightOutput = Normalize-MigratorOutput -Text $combinedPreflightOutput
         $successMessage = 'PREFLIGHT APTO - No se han ejecutado migraciones.'
     if ($preflightExitCode -ne 0 -or
@@ -681,12 +681,15 @@ GRANT USAGE ON SCHEMA public TO tfg_runtime;
             '20261105200545_AddInvoiceImportPersistence',
             '20261107175927_AddImportResultFailures',
             '20261108121921_AddImportResultErrorDetails',
-            '20261111094651_AddCustomerActivation'
+            '20261111094651_AddCustomerActivation',
+            '20261123083747_AddImportBatchInitiatedByUserId',
+            '20261124083217_AddAuditEventIntegrity',
+            '20261124125202_AddInvoiceIntegrity'
         )
 
         foreach ($run in @(
-            [pscustomobject]@{ Name = 'first'; ExpectedSummary = 'MIGRATE APTO - disponibles=14; aplicadas_antes=0; pendientes=14.' },
-            [pscustomobject]@{ Name = 'repeat'; ExpectedSummary = 'MIGRATE APTO - disponibles=14; aplicadas_antes=14; pendientes=0.' }
+            [pscustomobject]@{ Name = 'first'; ExpectedSummary = 'MIGRATE APTO - disponibles=17; aplicadas_antes=0; pendientes=17.' },
+            [pscustomobject]@{ Name = 'repeat'; ExpectedSummary = 'MIGRATE APTO - disponibles=17; aplicadas_antes=17; pendientes=0.' }
         )) {
             $migrateStdoutFile = Join-Path $clusterDirectory ("migrator-migrate-$($run.Name).stdout.tmp")
             $migrateStderrFile = Join-Path $clusterDirectory ("migrator-migrate-$($run.Name).stderr.tmp")
@@ -728,12 +731,12 @@ GRANT USAGE ON SCHEMA public TO tfg_runtime;
 SELECT COALESCE(string_agg("MigrationId", E'\n' ORDER BY "MigrationId"), '')
 FROM public."__EFMigrationsHistory";
 '@
-        # Invoke-TemporarySqlScalar rejoins psql's output lines using the
-        # platform newline. Split CRLF and LF uniformly so Windows does not
-        # leave a trailing carriage return on each migration identifier.
+        # Invoke-TemporarySqlScalar vuelve a unir las líneas de salida de psql con el salto de línea
+        # de la plataforma. Se separan CRLF y LF de forma uniforme para que Windows no deje
+        # un retorno de carro al final de cada identificador de migración.
         $actualMigrations = @($historyText -split '\r?\n' | Where-Object { $_.Length -gt 0 })
         if (-not [string]::Equals(($actualMigrations -join '|'), ($expectedMigrations -join '|'), [StringComparison]::Ordinal)) {
-            throw 'El historial PostgreSQL no contiene exactamente las 14 migraciones oficiales.'
+            throw 'El historial PostgreSQL no contiene exactamente las 17 migraciones oficiales.'
         }
 
         $requiredTables = @(
@@ -758,6 +761,12 @@ SELECT (
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'f' AND conrelid = 'public."InvoiceTaxBreakdown"'::regclass)
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'c' AND conname = 'CK_ImportResult_Status')
     AND EXISTS (SELECT 1 FROM pg_constraint WHERE contype = 'c' AND conname = 'CK_InvoiceSeries_NextNumber_NotBeforeInitial')
+    AND EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'public."AuditEvent"'::regclass
+                AND conname = 'CK_AuditEvent_Integrity' AND convalidated)
+    AND (SELECT count(*) FROM pg_trigger WHERE tgrelid = 'public."AuditEvent"'::regclass
+         AND NOT tgisinternal AND tgenabled = 'O'
+         AND tgname IN ('TR_AuditEvent_AppendOnly', 'TR_AuditEvent_RequireIntegrity')) = 2
+    AND (SELECT NOT prosecdef FROM pg_proc WHERE oid = 'public.tfg_guard_audit_event_integrity()'::regprocedure)
 )::text;
 '@
         if ($constraintsVerified -ne 'true') { throw 'No se encontraron claves foráneas o restricciones principales esperadas.' }
@@ -811,11 +820,11 @@ SELECT (
             throw 'La propiedad de objetos o los privilegios mínimos de tfg_runtime no coinciden con lo esperado.'
         }
 
-        Write-Host 'Validación de migraciones: 14 aplicadas, estructura/RLS/propiedad verificadas y segunda ejecución idempotente.'
+        Write-Host 'Validación de migraciones: 17 aplicadas, estructura/RLS/propiedad verificadas y segunda ejecución idempotente.'
     }
 }
 finally {
-    # Clear secrets in this process before cleanup, then restore the caller's values.
+    # Se eliminan los secretos de este proceso antes de la limpieza y después se restauran los valores del proceso que lo invocó.
     foreach ($secretName in @(
         'PGPASSWORD', 'TFG_TMP_MIGRATOR_PASSWORD', 'TFG_TMP_RUNTIME_PASSWORD',
         'TFG_RLS_TEST_MIGRATOR_PASSWORD'
@@ -835,7 +844,7 @@ finally {
                 Write-Warning "No se verificó la identidad del servidor; no se detendrá ni eliminará. Se conserva: $clusterDirectory"
             }
             else {
-                # Reconfirm process and listener ownership before stopping this data directory.
+                # Se vuelve a verificar la identidad del proceso y la pertenencia del listener antes de detener este directorio de datos.
                 try {
                     $processState = Get-TemporaryPostgresProcesses `
                         -DataDirectory $dataDirectory -RootProcessId $temporaryPostmasterPid
@@ -925,7 +934,7 @@ finally {
             Write-Warning 'Quedan listeners en el puerto temporal; se conservarán los archivos.'
         }
 
-        # If startup was attempted, the exact verified postmaster handle must be exited.
+        # Si se intentó arrancar, el proceso asociado al handle verificado del postmaster debe haber terminado.
         $processEnded = -not $serverStartAttempted
         if ($serverStartAttempted -and $null -ne $postmasterProcess) {
             try {

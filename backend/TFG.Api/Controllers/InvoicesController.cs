@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore.Storage;
 using TFG.Api.Authorization;
 using TFG.Application.Authorization;
 using TFG.Application.Invoices;
+using TFG.Application.Integrity;
 using TFG.Domain.Entities;
 using TFG.Infrastructure.Persistence;
 using TFG.Api.Subscriptions;
@@ -73,8 +74,9 @@ public sealed class InvoicesController(ApplicationDbContext db, ICurrentOrganiza
         if (invoice.Status != InvoiceStatus.Draft) return Conflict(new { error = "invoice_not_draft" });
 
         var customer = await db.Customers.SingleOrDefaultAsync(x => x.Id == invoice.CustomerId && x.OrganizationId == org, ct);
-        // The organization row remains locked until this request commits, including
-        // against contact changes made by OrganizationProfileController.
+        // El registro de la organización permanece bloqueado hasta que se confirma
+        // la transacción de esta petición. Esto también evita modificaciones simultáneas
+        // de los datos de contacto desde OrganizationProfileController.
         var issuer = await db.Organizations.AsNoTracking().SingleOrDefaultAsync(x => x.Id == org, ct);
         var version = await db.BillingRuleVersions.Include(x => x.VatRules).Include(x => x.ExemptionReasons).Include(x => x.WithholdingRules)
             .SingleOrDefaultAsync(x => x.Id == invoice.BillingRuleVersionId && x.OrganizationId == org, ct);
@@ -106,7 +108,7 @@ public sealed class InvoicesController(ApplicationDbContext db, ICurrentOrganiza
         catch (OverflowException) { return UnprocessableEntity(new { error = "amount_out_of_range" }); }
         if (!CalculationMatchesDraft(invoice, calculation)) return Conflict(new { error = "draft_calculation_mismatch" });
 
-        var now = Clock.GetUtcNow();
+        var now = InvoiceIntegritySealer.ToUtcMicroseconds(Clock.GetUtcNow());
         var subscription = await db.OrganizationSubscriptions.SingleOrDefaultAsync(x => x.OrganizationId == org && x.EndedAt == null, ct);
         if (subscription is null) return Conflict(new { error = "subscription_required" });
         var quota = await SubscriptionQuota.ReadAsync(db, subscription, now, ct);
@@ -137,6 +139,7 @@ public sealed class InvoicesController(ApplicationDbContext db, ICurrentOrganiza
         invoice.AmountPayable = calculation.Total - invoice.WithholdingAmount;
         invoice.Status = InvoiceStatus.Issued; invoice.UpdatedAt = now;
         version.IsLocked = true;
+        InvoiceIntegritySealer.SealIssuedInvoice(invoice);
         db.AuditEvents.Add(new AuditEvent
         {
             Id = Guid.NewGuid(), OrganizationId = org, ActorUserId = access.UserId,
@@ -178,15 +181,17 @@ public sealed class InvoicesController(ApplicationDbContext db, ICurrentOrganiza
         if (original.Status != InvoiceStatus.Issued) return Conflict(new { error = "issued_invoice_required" });
         if (await IsCancelledAsync(org, id, ct)) return Conflict(new { error = "cancelled_invoice_cannot_be_rectified" });
 
-        var now = Clock.GetUtcNow();
+        var now = InvoiceIntegritySealer.ToUtcMicroseconds(Clock.GetUtcNow());
         var corrective = CopyAsRectifyingDraft(original, now);
         db.Invoices.Add(corrective);
-        db.InvoiceRelations.Add(new InvoiceRelation
+        var relation = new InvoiceRelation
         {
             Id = Guid.NewGuid(), OrganizationId = org, OriginalInvoiceId = original.Id,
             CorrectiveInvoiceId = corrective.Id, RelationType = InvoiceRelationType.Rectification,
             IdempotencyKey = key, CreatedAt = now, CreatedByUserId = access.UserId
-        });
+        };
+        InvoiceIntegritySealer.SealRelation(relation);
+        db.InvoiceRelations.Add(relation);
         db.AuditEvents.Add(new AuditEvent
         {
             Id = Guid.NewGuid(), OrganizationId = org, ActorUserId = access.UserId,
@@ -220,13 +225,14 @@ public sealed class InvoicesController(ApplicationDbContext db, ICurrentOrganiza
         if (invoice.Status != InvoiceStatus.Issued) return Conflict(new { error = "issued_invoice_required" });
         if (await IsCancelledAsync(org, id, ct)) return Conflict(new { error = "invoice_already_cancelled" });
 
-        var now = Clock.GetUtcNow();
+        var now = InvoiceIntegritySealer.ToUtcMicroseconds(Clock.GetUtcNow());
         var relation = new InvoiceRelation
         {
             Id = Guid.NewGuid(), OrganizationId = org, OriginalInvoiceId = id,
             CorrectiveInvoiceId = null, RelationType = InvoiceRelationType.Cancellation,
             IdempotencyKey = key, CreatedAt = now, CreatedByUserId = access.UserId
         };
+        InvoiceIntegritySealer.SealRelation(relation);
         db.InvoiceRelations.Add(relation);
         db.AuditEvents.Add(new AuditEvent
         {

@@ -26,7 +26,7 @@ public sealed class InvoiceCalculationException(string code, string message) : E
     public string Code { get; } = code;
 }
 
-/// <summary>Performs draft arithmetic without choosing unresolved midpoint or treatment-key rules.</summary>
+/// <summary>Realiza los cálculos de los borradores sin fijar las reglas pendientes de redondeo en el punto medio ni de clave de tratamiento fiscal.</summary>
 public static class InvoiceCalculator
 {
     public static InvoiceCalculationResult Calculate(InvoiceCalculationRequest request)

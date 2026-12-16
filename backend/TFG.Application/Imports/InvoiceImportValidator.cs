@@ -42,8 +42,10 @@ public sealed record ImportInvoiceValidationResult(
 }
 
 /// <summary>
-/// Validates one grouped invoice at a time. OrganizationId is always explicit and is passed
-/// to tenant-scoped services for every customer, product, and rule-version lookup.
+/// Valida las facturas importadas una a una, después de agrupar sus operaciones.
+/// El identificador OrganizationId se proporciona siempre de forma explícita
+/// a los servicios que consultan clientes, productos y versiones de las reglas
+/// de facturación, para que las búsquedas se limiten a la organización correspondiente.
 /// </summary>
 public sealed class InvoiceImportValidator(
     CustomerService customers,
@@ -158,7 +160,8 @@ public sealed class InvoiceImportValidator(
                     line.WithholdingRule?.RatePercent,
                     line.WithholdingRule?.ApplicationBaseCode)).ToArray();
 
-                // v2.6 Anexo A.3 excludes global discounts from the import schema.
+                // El anexo A.3 de la versión 2.6 no contempla descuentos globales
+                // en el esquema de importación.
                 calculation = InvoiceCalculator.Calculate(new InvoiceCalculationRequest(calculationLines, null));
             }
             catch (InvoiceCalculationException ex)
@@ -257,7 +260,7 @@ public sealed class InvoiceImportValidator(
         BillingRuleVersionView version, string? code, VatRuleData? vat, ImportInvoiceGroup group,
         ImportSourceRow row, List<ImportInvoiceValidationIssue> issues)
     {
-        if (code is null) return null; // A 0 % VAT rule alone does not mean exemption.
+        if (code is null) return null; // Una regla de IVA al 0 % no implica por sí sola una exención.
         var reason = version.ExemptionReasons.SingleOrDefault(x => NormalizeCode(x.Code) == NormalizeCode(code));
         if (reason is null)
             Add(issues, group, "exemption_reason_not_found", "El motivo de exención no existe en la versión fiscal.", row.RowNumber, "Motivo_Exencion");

@@ -89,11 +89,7 @@ public sealed class ImportHistoryController(
         var safeOffset = pageOffset > int.MaxValue ? int.MaxValue : (int)pageOffset;
         var query =
             from batch in batches
-            join membership in db.OrganizationMemberships.AsNoTracking()
-                    .Where(x => x.OrganizationId == organizationId)
-                on new { MembershipId = batch.InitiatedByMembershipId, batch.OrganizationId }
-                equals new { MembershipId = membership.Id, membership.OrganizationId }
-            join user in db.Users.AsNoTracking() on membership.UserId equals user.Id
+            join user in db.Users.AsNoTracking() on batch.InitiatedByUserId equals user.Id
             orderby batch.ReceivedAt descending, batch.Id descending
             select new ImportBatchHistoryItem(
                 batch.Id,
@@ -136,11 +132,7 @@ public sealed class ImportHistoryController(
         var batch = await (
             from item in db.ImportBatches.AsNoTracking()
             where item.OrganizationId == organizationId && item.Id == id
-            join membership in db.OrganizationMemberships.AsNoTracking()
-                    .Where(x => x.OrganizationId == organizationId)
-                on new { MembershipId = item.InitiatedByMembershipId, item.OrganizationId }
-                equals new { MembershipId = membership.Id, membership.OrganizationId }
-            join user in db.Users.AsNoTracking() on membership.UserId equals user.Id
+            join user in db.Users.AsNoTracking() on item.InitiatedByUserId equals user.Id
             select new
             {
                 item.Id,

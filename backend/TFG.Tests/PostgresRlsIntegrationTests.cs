@@ -14,6 +14,7 @@ using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -30,10 +31,12 @@ using TFG.Application.Products;
 using TFG.Application.BillingRules;
 using TFG.Application.BillingSeries;
 using TFG.Application.Imports;
+using TFG.Application.Integrity;
 using TFG.Domain.Entities;
 using TFG.Infrastructure.Identity;
 using TFG.Infrastructure.Persistence;
 using UglyToad.PdfPig;
+using Xunit.Abstractions;
 
 namespace TFG.Tests;
 
@@ -52,7 +55,7 @@ public sealed class RequiresPostgresRlsFactAttribute : FactAttribute
 }
 
 [Collection("Account API integration")]
-public sealed class PostgresRlsIntegrationTests
+public sealed partial class PostgresRlsIntegrationTests(ITestOutputHelper output)
 {
     private const string DatabaseName = "tfg_rls_isolation_test";
     private const string RuntimeRole = "tfg_runtime";
@@ -75,7 +78,8 @@ public sealed class PostgresRlsIntegrationTests
         await using (var owner = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(MigratorConnectionString).Options))
         {
-            var issued = await owner.Invoices.SingleAsync(x => x.Id == invoiceIds.InvoiceAId);
+            var issued = await owner.Invoices.Include(x => x.Lines).Include(x => x.TaxBreakdowns)
+                .Include(x => x.WithholdingBreakdowns).SingleAsync(x => x.Id == invoiceIds.InvoiceAId);
             issued.Status = InvoiceStatus.Issued;
             issued.DocumentTypeSnapshot = "Ordinary";
             issued.InvoiceSeriesId = fiscal.SeriesAId;
@@ -83,8 +87,9 @@ public sealed class PostgresRlsIntegrationTests
             issued.SeriesFiscalYear = 2026;
             issued.Number = 42;
             issued.IdempotencyKey = "invoice-pdf-issued-a-0001";
-            issued.IssuedAt = DateTimeOffset.UtcNow;
+            issued.IssuedAt = InvoiceIntegritySealer.ToUtcMicroseconds(DateTimeOffset.UtcNow);
             issued.AmountPayable = issued.TotalAmount;
+            InvoiceIntegritySealer.SealIssuedInvoice(issued);
             await owner.SaveChangesAsync();
 
             (await owner.Organizations.SingleAsync(x => x.Id == tenants.OrganizationAId)).BusinessName = "EMISOR ACTUAL DISTINTO";
@@ -227,8 +232,8 @@ public sealed class PostgresRlsIntegrationTests
             createdDraft = Assert.IsType<InvoiceDetail>(responseDraft);
         }
 
-        // A later fiscal version is a new immutable version, not an edit to the
-        // version already referenced by the draft.
+        // Una nueva versión fiscal se registra como una versión independiente e
+        // inmutable; no modifica la versión que ya tiene asociada el borrador.
         var laterVersionId = Guid.NewGuid();
         await using (var owner = new ApplicationDbContext(
             new DbContextOptionsBuilder<ApplicationDbContext>()
@@ -484,6 +489,7 @@ public sealed class PostgresRlsIntegrationTests
         }
 
         InvoiceDetail issued = null!;
+        byte[] issuedCanonicalBytes = null!;
         await using (var db = CreateRuntimeDbContext())
         {
             var http = await InvokeAuthenticatedMiddlewareAsync(db, tenants.UserAId, CancellationToken.None, async (context, access) =>
@@ -492,6 +498,8 @@ public sealed class PostgresRlsIntegrationTests
                     new IssueInvoiceRequest { SeriesId = fiscal.SeriesAId }, "issue-key-0001", CancellationToken.None);
                 var ok = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(result);
                 issued = Assert.IsType<InvoiceDetail>(ok.Value);
+                issuedCanonicalBytes = IntegrityCanonicalizer.Serialize(IntegrityProjections.Invoice(
+                    db.Invoices.Local.Single(x => x.Id == draftId)));
                 context.Response.StatusCode = StatusCodes.Status200OK;
             });
             Assert.Equal(StatusCodes.Status200OK, http.Response.StatusCode);
@@ -564,6 +572,17 @@ public sealed class PostgresRlsIntegrationTests
                 http.Response.StatusCode = StatusCodes.Status200OK;
             });
         }
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
+        await AssertStoredBusinessIntegrityAsync(tenants);
+        await using (var read = await OpenCanonicalRuntimeContextAsync())
+        await using (var tx = await BeginCanonicalTransactionAsync(read, tenants, readOnly: true))
+        {
+            var recovered = await read.Invoices.AsNoTracking().Include(x => x.Lines).Include(x => x.TaxBreakdowns)
+                .Include(x => x.WithholdingBreakdowns).SingleAsync(x => x.Id == draftId);
+            Assert.Equal(issuedCanonicalBytes, IntegrityCanonicalizer.Serialize(IntegrityProjections.Invoice(recovered)));
+            Assert.Equal(IntegrityCanonicalizer.Sha256Hex(issuedCanonicalBytes), recovered.IntegrityHash);
+            await tx.CommitAsync();
+        }
     }
 
     [RequiresPostgresRlsFact]
@@ -613,6 +632,8 @@ public sealed class PostgresRlsIntegrationTests
             });
         }
         var issuerAtOriginal = string.Empty;
+        string? originalIntegrityHash = null;
+        string? rectificationIntegrityHash = null;
         var request = DraftRequest("Servicio original", 2m, 50m);
         var originalId = Guid.Empty;
         await using (var db = CreateRuntimeDbContext())
@@ -631,6 +652,7 @@ public sealed class PostgresRlsIntegrationTests
             {
                 var issued = Assert.IsType<OkObjectResult>(await new InvoicesController(db, access)
                     .Issue(originalId, new IssueInvoiceRequest { SeriesId = fiscal.SeriesAId }, "rect-original-01", CancellationToken.None));
+                originalIntegrityHash = db.Invoices.Local.Single(x => x.Id == originalId).IntegrityHash;
                 issuerAtOriginal = Assert.IsType<InvoiceDetail>(issued.Value).IssuerCity;
                 http.Response.StatusCode = StatusCodes.Status200OK;
             });
@@ -701,6 +723,11 @@ public sealed class PostgresRlsIntegrationTests
                     .CreateRectification(originalId, "rect-create-0001", CancellationToken.None));
                 var corrective = Assert.IsType<InvoiceDetail>(result.Value);
                 correctiveId = corrective.Id;
+                rectificationIntegrityHash = db.InvoiceRelations.Local.Single(x => x.CorrectiveInvoiceId == correctiveId).IntegrityHash;
+                Assert.Null(db.Invoices.Local.Single(x => x.Id == correctiveId).IntegrityHash);
+                var repeated = Assert.IsType<OkObjectResult>(await new InvoicesController(db, access)
+                    .CreateRectification(originalId, "rect-create-0001", CancellationToken.None));
+                Assert.Equal(correctiveId, Assert.IsType<InvoiceDetail>(repeated.Value).Id);
                 Assert.Equal(InvoiceDocumentType.Rectifying, corrective.DocumentType);
                 Assert.Equal(originalId, corrective.RelatedInvoiceId);
                 Assert.Equal(customers.CustomerAId, corrective.CustomerId);
@@ -810,6 +837,12 @@ public sealed class PostgresRlsIntegrationTests
             {
                 Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await new InvoicesController(db, access)
                     .Cancel(originalId, "cancel-original-01", CancellationToken.None));
+                var cancellationHash = db.InvoiceRelations.Local.Single(x => x.OriginalInvoiceId == originalId
+                    && x.RelationType == InvoiceRelationType.Cancellation).IntegrityHash;
+                Assert.IsType<OkObjectResult>(await new InvoicesController(db, access)
+                    .Cancel(originalId, "cancel-original-01", CancellationToken.None));
+                Assert.Equal(cancellationHash, db.InvoiceRelations.Local.Single(x => x.OriginalInvoiceId == originalId
+                    && x.RelationType == InvoiceRelationType.Cancellation).IntegrityHash);
                 var details = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await new InvoicesController(db, access)
                     .Get(originalId, CancellationToken.None));
                 var cancelledView = Assert.IsType<InvoiceDetail>(details.Value);
@@ -877,6 +910,17 @@ public sealed class PostgresRlsIntegrationTests
             mutation.Parameters.AddWithValue("id", originalId);
             var appendOnly = await Assert.ThrowsAsync<PostgresException>(() => mutation.ExecuteNonQueryAsync());
             Assert.Equal("42501", appendOnly.SqlState);
+        }
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
+        await AssertStoredBusinessIntegrityAsync(tenants);
+        await using (var read = await OpenCanonicalRuntimeContextAsync())
+        await using (var tx = await BeginCanonicalTransactionAsync(read, tenants, readOnly: true))
+        {
+            Assert.NotNull(originalIntegrityHash);
+            Assert.NotNull(rectificationIntegrityHash);
+            Assert.Equal(originalIntegrityHash, await read.Invoices.Where(x => x.Id == originalId).Select(x => x.IntegrityHash).SingleAsync());
+            Assert.Equal(rectificationIntegrityHash, await read.InvoiceRelations.Where(x => x.CorrectiveInvoiceId == correctiveId).Select(x => x.IntegrityHash).SingleAsync());
+            await tx.CommitAsync();
         }
     }
 
@@ -972,6 +1016,9 @@ public sealed class PostgresRlsIntegrationTests
         Assert.Equal(2L, await ownerCheck.InvoiceSeries.Where(x => x.Id == fiscal.SeriesBId).Select(x => x.NextNumber).SingleAsync());
         Assert.Equal(2, await ownerCheck.AuditEvents.CountAsync(x => x.OrganizationId == tenants.OrganizationAId && x.EventType == "Invoice.Issued"));
         Assert.Equal(1, await ownerCheck.AuditEvents.CountAsync(x => x.OrganizationId == tenants.OrganizationBId && x.EventType == "Invoice.Issued"));
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationBId);
+        AuditEvidence("17", "CONCURRENCY", "IssuedA=2;IssuedB=1;DuplicateEvents=False;HashesMatch=True");
     }
 
     [RequiresPostgresRlsFact]
@@ -1071,6 +1118,8 @@ public sealed class PostgresRlsIntegrationTests
         AddCookies(denied, token.Cookies);
         using var response = await client.SendAsync(denied);
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
+        AuditEvidence("17", "IDEMPOTENCY", "ConcurrentQuotaExtension=True;DuplicateEvents=False");
     }
 
     [RequiresPostgresRlsFact]
@@ -1108,8 +1157,7 @@ public sealed class PostgresRlsIntegrationTests
     public async Task OrganizationContactRollsBackWhenAuditInsertFailsAndKeepsOtherTenantIsolated()
     {
         await PrepareDatabaseAsync();
-        var interceptor = new RejectOrganizationAuditPayload();
-        await using var factory = new RlsApiFactory(RuntimeConnectionString, interceptor);
+        await using var factory = new RlsApiFactory(RuntimeConnectionString);
         var admin = await CreateIdentityUserAsync(factory, "org-update-rollback@example.test");
         var tenants = await SeedTenantsAsync(userAId: admin.Id, roleA: "Admin", roleB: "Admin");
         await using var owner = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
@@ -1140,13 +1188,18 @@ public sealed class PostgresRlsIntegrationTests
             return await client.SendAsync(request);
         }
 
-        await Assert.ThrowsAsync<DbUpdateException>(Update);
-        Assert.True(interceptor.Triggered);
+        // Se provoca un rechazo real de PostgreSQL; el JSON inválido fallaría antes del SQL.
+        await SetContactAuditFailureAsync(true);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<DbUpdateException>(Update);
+            Assert.Equal(PostgresErrorCodes.CheckViolation, Assert.IsType<PostgresException>(failure.InnerException).SqlState);
+        }
+        finally { await SetContactAuditFailureAsync(false); }
         Assert.Equal(before.FiscalAddress, (await owner.Organizations.AsNoTracking()
             .SingleAsync(x => x.Id == before.Id)).FiscalAddress);
         Assert.False(await owner.AuditEvents.AnyAsync(x => x.EntityId == before.Id && x.EventType == "Organization.ContactUpdated"));
 
-        interceptor.Enabled = false;
         using var saved = await Update();
         Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
         Assert.Equal("Torrejón de Ardoz", (await owner.Organizations.AsNoTracking()
@@ -1154,6 +1207,7 @@ public sealed class PostgresRlsIntegrationTests
         Assert.Equal(other.City, (await owner.Organizations.AsNoTracking()
             .SingleAsync(x => x.Id == other.Id)).City);
         Assert.Single(await owner.AuditEvents.Where(x => x.EntityId == before.Id && x.EventType == "Organization.ContactUpdated").ToListAsync());
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
     }
 
     [RequiresPostgresRlsFact]
@@ -1195,6 +1249,7 @@ public sealed class PostgresRlsIntegrationTests
         Assert.NotNull(history[0].EndedAt);
         Assert.Null(history[1].EndedAt);
         Assert.Equal(2, await owner.AuditEvents.CountAsync(x => x.OrganizationId == tenants.OrganizationAId && x.EventType == "Subscription.PlanChanged"));
+        await AssertStoredAuditIntegrityAsync(tenants.OrganizationAId);
     }
 
     [RequiresPostgresRlsFact]
@@ -1432,8 +1487,9 @@ public sealed class PostgresRlsIntegrationTests
         var customerIds = await SeedCustomersAsync(tenants);
         var productIds = await SeedProductsAsync(tenants);
 
-        // SeedCustomersAsync inserts the same code and NIF in both tenants;
-        // success demonstrates that uniqueness is organization-scoped.
+        // SeedCustomersAsync inserta el mismo código y NIF en ambas organizaciones.
+        // Si la operación se completa correctamente, demuestra que la restricción
+        // de unicidad se aplica por separado a cada organización.
         await using (var owner = await OpenOwnerConnectionAsync())
         {
             Assert.Equal(1, await CountAsync(
@@ -1790,7 +1846,8 @@ public sealed class PostgresRlsIntegrationTests
             "app.organization_membership_management",
             "");
 
-        // With no context, neither organization data nor memberships are visible.
+        // Sin un contexto establecido, no son visibles ni los datos de las
+        // organizaciones ni sus registros de pertenencia.
         Assert.Equal(0, await CountAsync(
             connection,
             transaction,
@@ -1800,7 +1857,8 @@ public sealed class PostgresRlsIntegrationTests
             transaction,
             "SELECT count(*) FROM public.\"Organization\""));
 
-        // User identity alone opens only the own-membership bootstrap path.
+        // Establecer únicamente la identidad del usuario permite consultar su propia
+        // membresía para iniciar el contexto de seguridad de la organización.
         await SetLocalSettingAsync(
             connection, transaction, "app.user_id", tenants.UserAId.ToString());
         Assert.Equal(1, await CountAsync(
@@ -1813,7 +1871,8 @@ public sealed class PostgresRlsIntegrationTests
             transaction,
             "SELECT count(*) FROM public.\"Organization\""));
 
-        // Adding the organization context still does not expose peer members.
+        // Establecer también el contexto de organización no permite consultar
+        // las membresías de otros usuarios.
         await SetLocalSettingAsync(
             connection, transaction, "app.organization_id", tenants.OrganizationAId.ToString());
         Assert.Equal(0, await CountAsync(
@@ -1822,8 +1881,8 @@ public sealed class PostgresRlsIntegrationTests
             "SELECT count(*) FROM public.\"OrganizationMembership\" WHERE \"Id\" = @id",
             peerMembershipId));
 
-        // The application enables this local scope only inside its
-        // ManagePermissions-authorized controller action.
+        // La aplicación activa este ámbito local únicamente dentro de la acción
+        // del controlador autorizada mediante ManagePermissions.
         await SetLocalSettingAsync(
             connection,
             transaction,
@@ -1840,8 +1899,8 @@ public sealed class PostgresRlsIntegrationTests
             "SELECT count(*) FROM public.\"OrganizationMembership\" WHERE \"Id\" = @id",
             tenants.MembershipBId));
 
-        // Even an explicit management scope cannot bypass the authenticated
-        // user and organization contexts.
+        // Ni siquiera un ámbito de gestión explícito puede eludir los contextos
+        // del usuario autenticado y de su organización.
         await SetLocalSettingAsync(connection, transaction, "app.user_id", "");
         Assert.Equal(0, await CountAsync(
             connection,
@@ -2179,7 +2238,7 @@ public sealed class PostgresRlsIntegrationTests
                 db.ImportBatches.Add(new ImportBatch
                 {
                     Id = firstBatchId, OrganizationId = tenants.OrganizationAId,
-                    InitiatedByMembershipId = tenants.MembershipAId,
+                    InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId,
                     ReceivedAt = DateTimeOffset.UtcNow, FileName = "import.csv", FileFormat = "CSV",
                     Status = ImportBatchStatus.Processing, DetectedCount = 1
                 });
@@ -2209,7 +2268,7 @@ public sealed class PostgresRlsIntegrationTests
                     db.ImportBatches.Add(new ImportBatch
                     {
                         Id = failedBatchId, OrganizationId = tenants.OrganizationAId,
-                        InitiatedByMembershipId = tenants.MembershipAId,
+                        InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId,
                         ReceivedAt = DateTimeOffset.UtcNow, FileName = "failed.csv", FileFormat = "CSV"
                     });
                     await db.SaveChangesAsync(ct);
@@ -2221,7 +2280,7 @@ public sealed class PostgresRlsIntegrationTests
                 db.ImportBatches.Add(new ImportBatch
                 {
                     Id = duplicateBatchId, OrganizationId = tenants.OrganizationAId,
-                    InitiatedByMembershipId = tenants.MembershipAId,
+                    InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId,
                     ReceivedAt = DateTimeOffset.UtcNow, FileName = "retry.csv", FileFormat = "CSV",
                     Status = ImportBatchStatus.Completed
                 });
@@ -2241,7 +2300,7 @@ public sealed class PostgresRlsIntegrationTests
                 db.ImportBatches.Add(new ImportBatch
                 {
                     Id = technicalFailureBatchId, OrganizationId = tenants.OrganizationAId,
-                    InitiatedByMembershipId = tenants.MembershipAId,
+                    InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId,
                     ReceivedAt = DateTimeOffset.UtcNow, FileName = "technical-failure.csv", FileFormat = "CSV",
                     Status = ImportBatchStatus.CompletedWithErrors, DetectedCount = 1,
                     ProcessedCount = 0, FailedCount = 1
@@ -2278,7 +2337,7 @@ public sealed class PostgresRlsIntegrationTests
                     db.ImportBatches.Add(new ImportBatch
                     {
                         Id = collisionBatchId, OrganizationId = tenants.OrganizationAId,
-                        InitiatedByMembershipId = tenants.MembershipAId,
+                        InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId,
                         ReceivedAt = DateTimeOffset.UtcNow, FileName = "collision.csv", FileFormat = "CSV"
                     });
                     db.ImportResults.Add(new ImportResult
@@ -2323,7 +2382,7 @@ public sealed class PostgresRlsIntegrationTests
             Assert.Equal(1, await owner.ImportedInvoiceFingerprints.CountAsync(x => x.OrganizationId == tenants.OrganizationAId));
         }
 
-        // A foreign tenant cannot associate a result with another tenant's batch.
+        // Una organización no puede asociar un resultado al lote de otra organización.
         await using (var owner = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(MigratorConnectionString).Options))
         {
@@ -2344,6 +2403,395 @@ public sealed class PostgresRlsIntegrationTests
         Assert.Equal(0, await CountAsync(runtime, transaction,
             "SELECT count(*) FROM public.\"ImportBatch\" WHERE \"Id\" = @id", firstBatchId));
         await transaction.CommitAsync();
+    }
+
+    [RequiresPostgresRlsFact]
+    public async Task ConcurrentIdenticalImportsProduceOneDraftAndTenantScopedFingerprints()
+    {
+        await PrepareDatabaseAsync();
+        var gate = new ImportFingerprintRaceGate();
+        // Solo esta fábrica necesita dos conexiones runtime simultáneas; el destino no cambia.
+        var connection = new NpgsqlConnectionStringBuilder(RuntimeConnectionString) { MaxPoolSize = 2 };
+        await using var factory = new RlsApiFactory(connection.ConnectionString, gate);
+        var importerA = await CreateIdentityUserAsync(factory, $"race-a-{Guid.NewGuid():N}@example.test");
+        var importerB = await CreateIdentityUserAsync(factory, $"race-b-{Guid.NewGuid():N}@example.test");
+        var tenants = await SeedTenantsAsync(importerA.Id, importerB.Id, roleA: "Admin", roleB: "Admin");
+        await SeedCustomersAsync(tenants);
+        var fiscal = await SeedFiscalSettingsAsync(tenants);
+        var now = new DateTimeOffset(2026, 11, 7, 12, 0, 0, TimeSpan.Zero);
+        await using (var owner = await OpenVerifiedMigratorConnectionAsync())
+        await using (var seed = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(owner).Options))
+        {
+            // Las descripciones fiscales también forman parte del contenido canónico.
+            var vatA = await seed.VatRules.SingleAsync(x => x.Id == fiscal.VatAId);
+            var vatB = await seed.VatRules.SingleAsync(x => x.Id == fiscal.VatBId);
+            vatB.Description = vatA.Description;
+            var plan = new BillingPlanOptions { Code = "BASIC", Name = "Básico ficticio", MonthlyInvoiceLimit = 50 };
+            SubscriptionQuota.StartPlan(seed, tenants.OrganizationAId, tenants.UserAId, plan, now, fullInitialQuota: true);
+            SubscriptionQuota.StartPlan(seed, tenants.OrganizationBId, tenants.UserBId, plan, now, fullInitialQuota: true);
+            await seed.SaveChangesAsync();
+        }
+
+        async Task<ImportConcurrencySnapshot> ReadAsync(Guid user, Guid org, Guid series)
+        {
+            await using var db = await OpenCanonicalRuntimeContextAsync();
+            await using var tx = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead);
+            await db.Database.ExecuteSqlRawAsync("SET TRANSACTION READ ONLY");
+            await SetTenantContextAsync((NpgsqlConnection)db.Database.GetDbConnection(), tx.GetDbTransaction(), user, org);
+            var subscription = await db.OrganizationSubscriptions.AsNoTracking().SingleAsync(x => x.OrganizationId == org);
+            var snapshot = new ImportConcurrencySnapshot(
+                await db.ImportBatches.AsNoTracking().Where(x => x.OrganizationId == org).ToArrayAsync(),
+                await db.ImportResults.AsNoTracking().Where(x => x.OrganizationId == org).ToArrayAsync(),
+                await db.Invoices.AsNoTracking().Include(x => x.Lines).Where(x => x.OrganizationId == org).ToArrayAsync(),
+                await db.ImportedInvoiceFingerprints.AsNoTracking().Where(x => x.OrganizationId == org).ToArrayAsync(),
+                await db.InvoiceSeries.Where(x => x.Id == series && x.OrganizationId == org).Select(x => x.NextNumber).SingleAsync(),
+                await SubscriptionQuota.ReadAsync(db, subscription, now, default));
+            Assert.Empty(db.ChangeTracker.Entries());
+            await tx.CommitAsync();
+            return snapshot;
+        }
+
+        var beforeA = await ReadAsync(tenants.UserAId, tenants.OrganizationAId, fiscal.SeriesAId);
+        var beforeB = await ReadAsync(tenants.UserBId, tenants.OrganizationBId, fiscal.SeriesBId);
+        foreach (var before in new[] { beforeA, beforeB })
+        {
+            Assert.Empty(before.Batches); Assert.Empty(before.Results);
+            Assert.Empty(before.Invoices); Assert.Empty(before.Fingerprints);
+            Assert.Equal(0L, before.Quota.Used); Assert.Equal(50L, before.Quota.Limit);
+        }
+        using var clientA1 = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false });
+        using var clientA2 = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false });
+        using var clientB = factory.CreateClient(new WebApplicationFactoryClientOptions
+            { BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false });
+        var cookiesA = await SignInPostgresAsync(clientA1, importerA.Email!);
+        var cookiesB = await SignInPostgresAsync(clientB, importerB.Email!);
+        var csv = ImportCsv(ImportCsvRow("imp-conc-01", "CUSTOMER-SHARED", "Servicio ficticio concurrente", "1", "10"));
+        using var request1 = await CreatePostgresUploadAsync(clientA1, cookiesA, csv, "race-a.csv", fiscal.VersionAId);
+        using var request2 = await CreatePostgresUploadAsync(clientA2, cookiesA, csv, "race-b.csv", fiscal.VersionAId);
+        ImportBatchResponse[] outcomes;
+        using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60)))
+        {
+            Task<HttpResponseMessage>? task1 = null;
+            Task<HttpResponseMessage>? task2 = null;
+            try
+            {
+                task1 = clientA1.SendAsync(request1, timeout.Token);
+                task2 = clientA2.SendAsync(request2, timeout.Token);
+                await gate.BothArrived.WaitAsync(TimeSpan.FromSeconds(20), timeout.Token);
+                gate.AssertIndependentLookups(tenants.OrganizationAId);
+                output.WriteLine("HISTORY-RLS|IMPCONC01|BARRIER|Arrivals=2;Empty=True;SameKey=True;ContextsDistinct=True;TransactionsDistinct=True;ConnectionsDistinct=True");
+                gate.Release();
+                var responses = await Task.WhenAll(task1, task2).WaitAsync(TimeSpan.FromSeconds(30), timeout.Token);
+                Assert.All(responses, response => Assert.Equal(HttpStatusCode.OK, response.StatusCode));
+                var first = await responses[0].Content.ReadFromJsonAsync<ImportBatchResponse>(timeout.Token);
+                var second = await responses[1].Content.ReadFromJsonAsync<ImportBatchResponse>(timeout.Token);
+                Assert.NotNull(first); Assert.NotNull(second);
+                outcomes = [first, second];
+            }
+            finally
+            {
+                // No se dispone la fábrica mientras una de las solicitudes siga en curso.
+                gate.Release();
+                try { await timeout.CancelAsync(); }
+                finally
+                {
+                    foreach (var task in new[] { task1, task2 })
+                    {
+                        if (task is null) continue;
+                        try { using var response = await task; }
+                        catch (Exception) { /* Se conserva la excepción original; ambas tareas quedan observadas. */ }
+                    }
+                }
+            }
+        }
+        // Se conservan las evidencias antes de una aserción que podría detener el caso.
+        for (var index = 0; index < outcomes.Length; index++)
+        {
+            var outcome = outcomes[index];
+            var status = Enum.TryParse<ImportBatchStatus>(outcome.Status, out var parsed) && Enum.IsDefined(parsed)
+                ? parsed.ToString() : "Unknown";
+            output.WriteLine($"HISTORY-RLS|IMPCONC01|RESPONSE|Request={index + 1};Status={status};Complete={outcome.IsComplete};Detected={outcome.TotalOperations};Processed={outcome.ProcessedCount};Duplicate={outcome.DuplicateCount};Rejected={outcome.RejectedCount};Failed={outcome.FailedCount}");
+        }
+        gate.WriteFailureEvidence(output);
+        var afterA = await ReadAsync(tenants.UserAId, tenants.OrganizationAId, fiscal.SeriesAId);
+        var persistedBatches = afterA.Batches.OrderBy(x => x.Id).ToArray();
+        for (var index = 0; index < persistedBatches.Length; index++)
+        {
+            var batch = persistedBatches[index];
+            output.WriteLine($"HISTORY-RLS|IMPCONC01|BATCH|Batch={index + 1};Status={batch.Status};Detected={batch.DetectedCount};Processed={batch.ProcessedCount};Duplicate={batch.DuplicateCount};Rejected={batch.RejectedCount};Failed={batch.FailedCount};Drafts={batch.DraftCreatedCount}");
+        }
+        output.WriteLine($"HISTORY-RLS|IMPCONC01|PERSISTENCE|Batches={afterA.Batches.Length};Results={afterA.Results.Length};Processed={afterA.Results.Count(x => x.Status == ImportResultStatus.Processed)};Duplicate={afterA.Results.Count(x => x.Status == ImportResultStatus.Duplicate)};Rejected={afterA.Results.Count(x => x.Status == ImportResultStatus.Rejected)};Failed={afterA.Results.Count(x => x.Status == ImportResultStatus.Failed)};Pending={afterA.Results.Count(x => x.Status == ImportResultStatus.Pending)};Processing={afterA.Results.Count(x => x.Status == ImportResultStatus.Processing)};Drafts={afterA.Invoices.Count(x => x.Status == InvoiceStatus.Draft)};Fingerprints={afterA.Fingerprints.Length};Conflicts={gate.UniqueConflicts}");
+        Assert.Equal(1, gate.UniqueConflicts);
+        Assert.NotEqual(outcomes[0].ImportBatchId, outcomes[1].ImportBatchId);
+        Assert.All(outcomes, outcome =>
+        {
+            Assert.Equal("Completed", outcome.Status); Assert.True(outcome.IsComplete);
+            Assert.Equal(1, outcome.TotalOperations);
+            Assert.Equal(1, outcome.ProcessedCount + outcome.DuplicateCount);
+            Assert.Equal(0, outcome.RejectedCount); Assert.Equal(0, outcome.FailedCount);
+            Assert.Null(outcome.ErrorCode); Assert.Empty(outcome.Issues);
+        });
+        Assert.Equal(1, outcomes.Sum(x => x.ProcessedCount));
+        Assert.Equal(1, outcomes.Sum(x => x.DuplicateCount));
+        AssertImportConcurrencySnapshot(afterA, beforeA, processed: 1, duplicates: 1);
+        Assert.Equal(outcomes.Select(x => x.ImportBatchId).OrderBy(x => x), afterA.Batches.Select(x => x.Id).OrderBy(x => x));
+        foreach (var outcome in outcomes)
+        {
+            var batch = Assert.Single(afterA.Batches, x => x.Id == outcome.ImportBatchId);
+            Assert.Equal(outcome.ProcessedCount, batch.ProcessedCount);
+            Assert.Equal(outcome.DuplicateCount, batch.DuplicateCount);
+        }
+        var original = Assert.Single(afterA.Fingerprints);
+        gate.AssertStoredFingerprint(original);
+        output.WriteLine("HISTORY-RLS|IMPCONC01|RACE|SQLSTATE=23505;Conflicts=1;Processed=1;Duplicate=1;Drafts=1;Fingerprints=1;Batches=2;CountersMatch=True");
+
+        // La misma huella debe poder existir en otra organización, sin cambiar el contenido.
+        using (var request = await CreatePostgresUploadAsync(clientB, cookiesB, csv, "same-content.csv", fiscal.VersionBId))
+        using (var response = await clientB.SendAsync(request))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var outcome = await response.Content.ReadFromJsonAsync<ImportBatchResponse>();
+            Assert.NotNull(outcome);
+            Assert.Equal(1, outcome.ProcessedCount); Assert.Equal(0, outcome.DuplicateCount);
+            Assert.Equal(0, outcome.RejectedCount); Assert.Equal(0, outcome.FailedCount);
+        }
+        var afterB = await ReadAsync(tenants.UserBId, tenants.OrganizationBId, fiscal.SeriesBId);
+        AssertImportConcurrencySnapshot(afterB, beforeB, processed: 1, duplicates: 0);
+        var other = Assert.Single(afterB.Fingerprints);
+        Assert.Equal(original.CanonicalizationVersion, other.CanonicalizationVersion);
+        Assert.Equal(original.Sha256, other.Sha256);
+        Assert.NotEqual(original.OrganizationId, other.OrganizationId);
+        Assert.NotEqual(original.Id, other.Id); Assert.NotEqual(original.InvoiceId, other.InvoiceId);
+        Assert.NotEqual(original.OriginalImportResultId, other.OriginalImportResultId);
+        output.WriteLine("HISTORY-RLS|IMPCONC01|TENANTS|SameVersion=True;SameHash=True;IndependentRecords=True;Processed=1");
+
+        // Se mantiene incluso ID_Operacion: la cantidad, no el identificador, distingue esta factura.
+        var changed = ImportCsv(ImportCsvRow("imp-conc-01", "CUSTOMER-SHARED", "Servicio ficticio concurrente", "2", "10"));
+        Guid changedBatch;
+        using (var request = await CreatePostgresUploadAsync(clientA1, cookiesA, changed, "different-content.csv", fiscal.VersionAId))
+        using (var response = await clientA1.SendAsync(request))
+        {
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var outcome = await response.Content.ReadFromJsonAsync<ImportBatchResponse>();
+            Assert.NotNull(outcome);
+            changedBatch = outcome.ImportBatchId;
+            Assert.Equal(1, outcome.ProcessedCount); Assert.Equal(0, outcome.DuplicateCount);
+            Assert.Equal(0, outcome.RejectedCount); Assert.Equal(0, outcome.FailedCount);
+        }
+        var finalA = await ReadAsync(tenants.UserAId, tenants.OrganizationAId, fiscal.SeriesAId);
+        AssertImportConcurrencySnapshot(finalA, beforeA, processed: 2, duplicates: 1);
+        var changedResult = Assert.Single(finalA.Results, x => x.ImportBatchId == changedBatch);
+        var changedFingerprint = Assert.Single(finalA.Fingerprints, x => x.OriginalImportResultId == changedResult.Id);
+        Assert.Equal(original.CanonicalizationVersion, changedFingerprint.CanonicalizationVersion);
+        Assert.NotEqual(original.Sha256, changedFingerprint.Sha256);
+        Assert.Equal(2m, Assert.Single(Assert.Single(finalA.Invoices, x => x.Id == changedResult.InvoiceId).Lines).Quantity);
+        Assert.Equal(1, gate.UniqueConflicts);
+        output.WriteLine("HISTORY-RLS|IMPCONC01|DISTINCT|QuantityChanged=True;HashDifferent=True;Processed=1;DraftsA=2;FingerprintsA=2");
+        output.WriteLine("HISTORY-RLS|IMPCONC01|EFFECTS|Issued=0;NumberingUnchanged=True;QuotaUnchanged=True;Failed=0;Rejected=0;Pending=0");
+    }
+
+    private sealed record ImportConcurrencySnapshot(ImportBatch[] Batches, ImportResult[] Results,
+        Invoice[] Invoices, ImportedInvoiceFingerprint[] Fingerprints, long NextNumber, MonthlyQuota Quota);
+
+    private static void AssertImportConcurrencySnapshot(ImportConcurrencySnapshot actual,
+        ImportConcurrencySnapshot before, int processed, int duplicates)
+    {
+        Assert.Equal(processed + duplicates, actual.Batches.Length);
+        Assert.Equal(processed + duplicates, actual.Results.Length);
+        Assert.Equal(processed, actual.Invoices.Length);
+        Assert.Equal(processed, actual.Fingerprints.Length);
+        Assert.Equal(processed, actual.Results.Count(x => x.Status == ImportResultStatus.Processed));
+        Assert.Equal(duplicates, actual.Results.Count(x => x.Status == ImportResultStatus.Duplicate));
+        Assert.All(actual.Invoices, invoice =>
+        {
+            Assert.Equal(InvoiceStatus.Draft, invoice.Status);
+            Assert.Null(invoice.IssuedAt); Assert.Null(invoice.Number);
+        });
+        Assert.Equal(before.NextNumber, actual.NextNumber);
+        Assert.Equal(before.Quota, actual.Quota);
+        foreach (var batch in actual.Batches)
+        {
+            var result = Assert.Single(actual.Results, x => x.ImportBatchId == batch.Id);
+            Assert.Equal(ImportBatchStatus.Completed, batch.Status);
+            Assert.NotNull(batch.CompletedAt);
+            Assert.Null(batch.ErrorCode); Assert.Null(batch.ErrorMessage);
+            Assert.Equal(1, batch.DetectedCount);
+            Assert.Equal(result.Status == ImportResultStatus.Processed ? 1 : 0, batch.ProcessedCount);
+            Assert.Equal(batch.ProcessedCount, batch.DraftCreatedCount);
+            Assert.Equal(result.Status == ImportResultStatus.Duplicate ? 1 : 0, batch.DuplicateCount);
+            Assert.Equal(0, batch.RejectedCount); Assert.Equal(0, batch.FailedCount);
+            Assert.Null(result.ErrorCode); Assert.Null(result.ErrorMessage); Assert.Null(result.ErrorDetails);
+            Assert.Equal(batch.OrganizationId, result.OrganizationId);
+            if (result.Status == ImportResultStatus.Processed)
+            {
+                Assert.NotNull(result.InvoiceId); Assert.Null(result.DuplicateOfFingerprintId);
+                var fingerprint = Assert.Single(actual.Fingerprints, x => x.OriginalImportResultId == result.Id);
+                Assert.Equal(result.InvoiceId, fingerprint.InvoiceId);
+                Assert.Equal(result.OrganizationId, fingerprint.OrganizationId);
+                Assert.Single(actual.Invoices, x => x.Id == fingerprint.InvoiceId && x.OrganizationId == result.OrganizationId);
+            }
+            else
+            {
+                Assert.Equal(ImportResultStatus.Duplicate, result.Status);
+                Assert.Null(result.InvoiceId); Assert.NotNull(result.DuplicateOfFingerprintId);
+                Assert.Single(actual.Fingerprints, x => x.Id == result.DuplicateOfFingerprintId
+                    && x.OrganizationId == result.OrganizationId);
+            }
+        }
+    }
+
+    private sealed class ImportFingerprintRaceGate : DbCommandInterceptor, ISaveChangesInterceptor
+    {
+        private const string UniqueIndex = "UX_ImportedInvoiceFingerprint_Organization_Version_Hash";
+        private readonly TaskCompletionSource<bool> _bothArrived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly List<Lookup> _lookups = [];
+        private readonly List<FailureObservation> _failures = [];
+        private readonly HashSet<Exception> _countedConflicts = new(ReferenceEqualityComparer.Instance);
+        private int _uniqueConflicts;
+        private sealed record FailureObservation(string Source, string ExceptionType, string PostgresType,
+            string SqlState, bool ExpectedIndex, bool NewConflict, bool BillingVersionGuard);
+        private sealed record Lookup(Guid ContextId, DbTransaction Transaction, NpgsqlConnection Connection,
+            int BackendPid, Guid OrganizationId, short Version, string Hash);
+
+        public Task BothArrived => _bothArrived.Task;
+        public int UniqueConflicts => Volatile.Read(ref _uniqueConflicts);
+        public void Release() => _release.TrySetResult(true);
+
+        public void AssertIndependentLookups(Guid organizationId)
+        {
+            lock (_lookups)
+            {
+                Assert.Equal(2, _lookups.Count);
+                var first = _lookups[0]; var second = _lookups[1];
+                Assert.NotEqual(first.ContextId, second.ContextId);
+                Assert.NotSame(first.Transaction, second.Transaction);
+                Assert.NotSame(first.Connection, second.Connection);
+                Assert.True(first.BackendPid > 0 && second.BackendPid > 0);
+                Assert.NotEqual(first.BackendPid, second.BackendPid);
+                Assert.Equal(organizationId, first.OrganizationId);
+                Assert.Equal(first.OrganizationId, second.OrganizationId);
+                Assert.Equal(first.Version, second.Version);
+                Assert.Equal(first.Hash, second.Hash);
+            }
+        }
+
+        public void AssertStoredFingerprint(ImportedInvoiceFingerprint fingerprint)
+        {
+            lock (_lookups)
+            {
+                Assert.Equal(2, _lookups.Count);
+                Assert.All(_lookups, lookup =>
+                {
+                    Assert.Equal(fingerprint.OrganizationId, lookup.OrganizationId);
+                    Assert.Equal(fingerprint.CanonicalizationVersion, lookup.Version);
+                    Assert.Equal(fingerprint.Sha256, lookup.Hash);
+                });
+            }
+        }
+
+        public override async ValueTask<DbDataReader> ReaderExecutedAsync(DbCommand command,
+            CommandExecutedEventData eventData, DbDataReader result, CancellationToken cancellationToken = default)
+        {
+            if (_release.Task.IsCompleted || !command.CommandText.TrimStart().StartsWith("SELECT", StringComparison.Ordinal)
+                || !command.CommandText.Contains("FROM \"ImportedInvoiceFingerprint\"", StringComparison.Ordinal))
+                return result;
+            try
+            {
+                Assert.False(result.HasRows);
+                var connection = Assert.IsType<NpgsqlConnection>(command.Connection);
+                Assert.NotNull(command.Transaction); Assert.NotNull(eventData.Context);
+                var values = command.Parameters.Cast<DbParameter>().Select(x => x.Value).ToArray();
+                var lookup = new Lookup(eventData.Context.ContextId.InstanceId, command.Transaction, connection,
+                    connection.ProcessID, Assert.Single(values.OfType<Guid>()),
+                    Convert.ToInt16(Assert.Single(values.Where(x => x is short or int))), Assert.Single(values.OfType<string>()));
+                lock (_lookups)
+                {
+                    _lookups.Add(lookup);
+                    Assert.InRange(_lookups.Count, 1, 2);
+                    if (_lookups.Count == 2) _bothArrived.TrySetResult(true);
+                }
+                await _release.Task.WaitAsync(TimeSpan.FromSeconds(25), cancellationToken);
+                return result;
+            }
+            catch (Exception error)
+            {
+                _bothArrived.TrySetException(error);
+                throw;
+            }
+        }
+
+        public override void CommandFailed(DbCommand command, CommandErrorEventData eventData)
+            => ObserveFailure("CommandSync", eventData.Exception);
+
+        public override Task CommandFailedAsync(DbCommand command, CommandErrorEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            ObserveFailure("CommandAsync", eventData.Exception);
+            return Task.CompletedTask;
+        }
+
+        public void SaveChangesFailed(DbContextErrorEventData eventData)
+            => ObserveFailure("SaveSync", eventData.Exception);
+
+        public Task SaveChangesFailedAsync(DbContextErrorEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            ObserveFailure("SaveAsync", eventData.Exception);
+            return Task.CompletedTask;
+        }
+
+        private void ObserveFailure(string source, Exception error)
+        {
+            // Una misma excepción PostgreSQL puede llegar desde el comando y desde SaveChanges.
+            // Se compara su referencia, no sus datos: dos errores distintos no deben fusionarse.
+            var visited = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+            var pending = new Stack<Exception>();
+            pending.Push(error);
+            var foundPostgres = false;
+            lock (_failures)
+            {
+                while (pending.TryPop(out var current))
+                {
+                    if (!visited.Add(current)) continue;
+                    if (current is PostgresException postgres)
+                    {
+                        foundPostgres = true;
+                        var expectedIndex = string.Equals(postgres.ConstraintName, UniqueIndex, StringComparison.Ordinal);
+                        var newConflict = postgres.SqlState == PostgresErrorCodes.UniqueViolation && expectedIndex
+                            && _countedConflicts.Add(postgres);
+                        if (newConflict) Interlocked.Increment(ref _uniqueConflicts);
+                        _failures.Add(new FailureObservation(source, TypeToken(error), TypeToken(postgres),
+                            SafeToken(postgres.SqlState), expectedIndex, newConflict,
+                            postgres.SqlState == "23514" && string.Equals(postgres.MessageText,
+                                "A used billing rule version is immutable.", StringComparison.Ordinal)));
+                    }
+                    if (current.InnerException is { } inner) pending.Push(inner);
+                    if (current is AggregateException aggregate)
+                        foreach (var nested in aggregate.InnerExceptions) pending.Push(nested);
+                }
+                if (!foundPostgres)
+                    _failures.Add(new FailureObservation(source, TypeToken(error), "None", "None", false, false, false));
+            }
+        }
+
+        private static string TypeToken(Exception error) => SafeToken(error.GetType().FullName ?? error.GetType().Name);
+
+        private static string SafeToken(string value)
+            => new(value.Select(character => character is >= 'A' and <= 'Z' or >= 'a' and <= 'z'
+                or >= '0' and <= '9' or '.' ? character : '.').ToArray());
+
+        public void WriteFailureEvidence(ITestOutputHelper evidence)
+        {
+            FailureObservation[] observations;
+            lock (_failures) observations = _failures.ToArray();
+            evidence.WriteLine($"HISTORY-RLS|IMPCONC01|OBSERVATIONS|PostgresObservations={observations.Count(x => x.PostgresType != "None")};Records={observations.Length};UniqueConflicts={UniqueConflicts}");
+            foreach (var observation in observations)
+                evidence.WriteLine($"HISTORY-RLS|IMPCONC01|EXCEPTION|Source={observation.Source};Type={observation.ExceptionType};PostgresType={observation.PostgresType};SqlState={observation.SqlState};ExpectedIndex={observation.ExpectedIndex};NewConflict={observation.NewConflict};BillingVersionGuard={observation.BillingVersionGuard}");
+        }
     }
 
     [RequiresPostgresRlsFact]
@@ -2390,8 +2838,8 @@ public sealed class PostgresRlsIntegrationTests
             uploadTask = client.SendAsync(request);
             await gate.Paused.WaitAsync(TimeSpan.FromSeconds(30));
 
-            // This independent read uses the migrator role only to observe committed state while
-            // the runtime request is paused. Runtime tenant isolation is asserted separately by
+            // Esta lectura independiente usa el rol migrador solo para observar el estado confirmado mientras
+            // la petición runtime está en pausa. El aislamiento entre organizaciones se comprueba por separado en
             // ImportHttpFlowPersistsDraftsDuplicatesFailuresAndTenantScopedHistoryInPostgres.
             await using var observer = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
                 .UseNpgsql(MigratorConnectionString).Options);
@@ -2440,7 +2888,7 @@ public sealed class PostgresRlsIntegrationTests
             if (uploadTask is not null && response is null)
             {
                 try { response = await uploadTask.WaitAsync(TimeSpan.FromSeconds(30)); }
-                catch { /* Preserve the original assertion or timeout failure. */ }
+                catch { /* Se conserva el fallo original de la aserción o del tiempo de espera. */ }
             }
             response?.Dispose();
         }
@@ -2599,8 +3047,8 @@ public sealed class PostgresRlsIntegrationTests
             Assert.Equal(4, await owner.ImportedInvoiceFingerprints.CountAsync(x => x.OrganizationId == tenants.OrganizationAId));
         }
 
-        // Exercise the same conditional-update shape under tfg_runtime with the other tenant's
-        // context. RLS must hide both the foreign result and its batch from EF ExecuteUpdate.
+        // Se prueba la misma actualización condicional con tfg_runtime y el contexto de la otra
+        // organización. RLS debe ocultar tanto el resultado ajeno como su lote a ExecuteUpdate de EF.
         await using (var runtimeDb = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(RuntimeConnectionString).Options))
         await using (var runtimeTransaction = await runtimeDb.Database.BeginTransactionAsync())
@@ -2613,7 +3061,7 @@ public sealed class PostgresRlsIntegrationTests
                 ownerSeed.ImportBatches.Add(new ImportBatch
                 {
                     Id = rlsFixtureBatchId, OrganizationId = tenants.OrganizationAId,
-                    InitiatedByMembershipId = tenants.MembershipAId, ReceivedAt = DateTimeOffset.UtcNow,
+                    InitiatedByMembershipId = tenants.MembershipAId, InitiatedByUserId = tenants.UserAId, ReceivedAt = DateTimeOffset.UtcNow,
                     FileName = "foreign-processing.csv", FileFormat = "CSV",
                     Status = ImportBatchStatus.Processing, DetectedCount = 1
                 });
@@ -2656,8 +3104,8 @@ public sealed class PostgresRlsIntegrationTests
                 .Select(x => x.FailedCount).SingleAsync());
         }
 
-        // Reimport identical invoice content using a different operation identifier: it must
-        // create a new attempt/result but no second draft because ID_Operacion is not hashed.
+        // Se reimporta el mismo contenido de factura con otro identificador de operación: debe
+        // crearse un nuevo intento/resultado, pero no otro borrador, porque ID_Operacion no se incluye en el hash.
         using (var duplicateRequest = await CreatePostgresUploadAsync(clientA, cookiesA,
             ImportCsv(ImportCsvRow("operation-renamed", "CUSTOMER-SHARED", "segunda operación", "1", "30")),
             "duplicate.csv", fiscal.VersionAId))
@@ -2746,9 +3194,9 @@ public sealed class PostgresRlsIntegrationTests
             await ExecuteOwnerSqlAsync($"DROP TRIGGER IF EXISTS \"{triggerName}\" ON public.\"InvoiceLine\"; DROP FUNCTION IF EXISTS public.\"{functionName}\"();");
         }
 
-        // Fail after the conditional Processed update has executed but before the unit of work
-        // commits its batch counter. The transaction must roll back the invoice, result transition,
-        // fingerprint, and processed counter; the separate failure unit may then record Failed.
+        // Se provoca un fallo después de ejecutar la actualización condicional a Processed, pero antes de que
+        // la unidad de trabajo confirme el contador del lote. La transacción debe revertir la factura, el cambio
+        // de estado del resultado, la huella y el contador de procesados; otra unidad puede registrar Failed después.
         var counterTriggerName = $"tfg_import_counter_failure_{Guid.NewGuid():N}";
         var counterFunctionName = $"tfg_import_counter_failure_fn_{Guid.NewGuid():N}";
         await ExecuteOwnerSqlAsync($"""
@@ -2810,7 +3258,7 @@ public sealed class PostgresRlsIntegrationTests
             await ExecuteOwnerSqlAsync($"DROP TRIGGER IF EXISTS \"{counterTriggerName}\" ON public.\"ImportBatch\"; DROP FUNCTION IF EXISTS public.\"{counterFunctionName}\"();");
         }
 
-        // Structural errors also retain the received batch but never create invoice results.
+        // Los errores estructurales también conservan el lote recibido, pero nunca crean resultados de factura.
         Guid structuralBatchId;
         using (var structuralRequest = await CreatePostgresUploadAsync(clientA, cookiesA,
             Encoding.UTF8.GetBytes("Unknown;Header\nvalue;value"), "structural.csv", fiscal.VersionAId))
@@ -2848,8 +3296,8 @@ public sealed class PostgresRlsIntegrationTests
             Assert.Equal(HttpStatusCode.OK, historyResponse.StatusCode);
             var page = await historyResponse.Content.ReadFromJsonAsync<ImportBatchHistoryPage>();
             Assert.NotNull(page);
-            // Seven batches exist in this organization: five normal import attempts, the
-            // post-transition rollback attempt, and the Processing fixture used for the RLS check.
+            // Esta organización tiene siete lotes: cinco intentos normales de importación, el intento
+            // revertido tras el cambio de estado y el lote de prueba en Processing usado para comprobar RLS.
             Assert.Equal(7, page.TotalCount);
             Assert.Contains(page.Items, x => x.Id == batchId);
         }
@@ -2890,8 +3338,8 @@ public sealed class PostgresRlsIntegrationTests
             Assert.NotNull(detail);
             Assert.Equal(4, detail.TotalOperations);
             Assert.Equal(3, detail.DraftCreatedCount);
-            // Both API surfaces should report the same successful-operation count.
-            // This assertion also guards against rejected results being counted twice.
+            // Ambas interfaces de la API deben devolver el mismo número de operaciones satisfactorias.
+            // Esta aserción también evita que los resultados rechazados se cuenten dos veces.
             Assert.Equal(outcome.ProcessedCount, detail.ProcessedCount);
             Assert.Equal(1, detail.RejectedCount);
             Assert.Equal(new[] { "op-a", "op-b", "op-rejected", "op-d" },
@@ -2944,6 +3392,304 @@ public sealed class PostgresRlsIntegrationTests
         AddCookies(inactiveHistory, cookiesB);
         using var inactiveResponse = await clientB.SendAsync(inactiveHistory);
         Assert.Equal(HttpStatusCode.Unauthorized, inactiveResponse.StatusCode);
+    }
+
+    [RequiresPostgresRlsFact]
+    public async Task ImportHistoryIsSharedWithinOrganizationWithoutImportPermissionAndIsTenantIsolated()
+    {
+        await PrepareDatabaseAsync();
+        await using var factory = new RlsApiFactory(RuntimeConnectionString);
+        var a1 = await CreateIdentityUserAsync(factory, $"history-a1-{Guid.NewGuid():N}@example.test");
+        var a2 = await CreateIdentityUserAsync(factory, $"history-a2-{Guid.NewGuid():N}@example.test");
+        var b1 = await CreateIdentityUserAsync(factory, $"history-b1-{Guid.NewGuid():N}@example.test");
+        var tenants = await SeedTenantsAsync(a1.Id, b1.Id);
+        var membershipA2 = CreateMembership(a2.Id, tenants.OrganizationAId, "Standard");
+        // El propietario solo prepara datos ficticios en el clúster ya verificado.
+        await using (var setup = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(MigratorConnectionString).Options))
+        {
+            setup.OrganizationMemberships.Add(membershipA2);
+            setup.OrganizationPermissionGrants.Add(new OrganizationPermissionGrant
+            {
+                Id = Guid.NewGuid(), OrganizationId = tenants.OrganizationAId,
+                OrganizationMembershipId = tenants.MembershipAId,
+                Permission = nameof(OrganizationPermission.ImportInvoices)
+            });
+            await setup.SaveChangesAsync();
+        }
+        await SeedCustomersAsync(tenants);
+        var fiscal = await SeedFiscalSettingsAsync(tenants);
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions
+        {
+            BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false
+        });
+        var cookiesA1 = await SignInPostgresAsync(client, a1.Email!);
+        var cookiesA2 = await SignInPostgresAsync(client, a2.Email!);
+        var cookiesB1 = await SignInPostgresAsync(client, b1.Email!);
+        var csv = ImportCsv(
+            ImportCsvRow("shared-history", "CUSTOMER-SHARED", "Primera linea", "1", "10"),
+            ImportCsvRow("shared-history", "CUSTOMER-SHARED", "Segunda linea", "2", "10"));
+        using var upload = await CreatePostgresUploadAsync(client, cookiesA1, csv, "shared-history.csv", fiscal.VersionAId);
+        using var uploaded = await client.SendAsync(upload);
+        output.WriteLine($"HISTORY-RLS|A1|UPLOAD|HTTP={(int)uploaded.StatusCode}");
+        Assert.Equal(HttpStatusCode.OK, uploaded.StatusCode);
+        var outcome = await uploaded.Content.ReadFromJsonAsync<ImportBatchResponse>();
+        Assert.NotNull(outcome);
+        var batchId = outcome.ImportBatchId;
+
+        // Se recogen todas las respuestas antes de comprobar el acceso compartido.
+        using var listA1Response = await SendPostgresGetAsync(client, cookiesA1, "/api/imports?page=1&pageSize=100");
+        using var detailA1Response = await SendPostgresGetAsync(client, cookiesA1, $"/api/imports/{batchId}");
+        using var listA2Response = await SendPostgresGetAsync(client, cookiesA2, "/api/imports?page=1&pageSize=100");
+        using var detailA2Response = await SendPostgresGetAsync(client, cookiesA2, $"/api/imports/{batchId}");
+        using var listB1Response = await SendPostgresGetAsync(client, cookiesB1, "/api/imports?page=1&pageSize=100");
+        using var detailB1Response = await SendPostgresGetAsync(client, cookiesB1, $"/api/imports/{batchId}");
+        using var deniedUpload = await CreatePostgresUploadAsync(client, cookiesA2, csv, "denied.csv", fiscal.VersionAId);
+        using var deniedResponse = await client.SendAsync(deniedUpload);
+        var listA1 = listA1Response.StatusCode == HttpStatusCode.OK
+            ? await listA1Response.Content.ReadFromJsonAsync<ImportBatchHistoryPage>() : null;
+        var listA2 = listA2Response.StatusCode == HttpStatusCode.OK
+            ? await listA2Response.Content.ReadFromJsonAsync<ImportBatchHistoryPage>() : null;
+        var listB1 = listB1Response.StatusCode == HttpStatusCode.OK
+            ? await listB1Response.Content.ReadFromJsonAsync<ImportBatchHistoryPage>() : null;
+        var detailA1 = detailA1Response.StatusCode == HttpStatusCode.OK
+            ? await detailA1Response.Content.ReadFromJsonAsync<ImportBatchHistoryDetail>() : null;
+        var detailA2 = detailA2Response.StatusCode == HttpStatusCode.OK
+            ? await detailA2Response.Content.ReadFromJsonAsync<ImportBatchHistoryDetail>() : null;
+
+        bool batchPersisted, twoLineDraft, noA2Grants;
+        int batchCount;
+        await using (var db = CreateRuntimeDbContext())
+        await using (var transaction = await db.Database.BeginTransactionAsync())
+        {
+            await SetTenantContextAsync((NpgsqlConnection)db.Database.GetDbConnection(), transaction.GetDbTransaction(),
+                a1.Id, tenants.OrganizationAId);
+            batchPersisted = await db.ImportBatches.AnyAsync(x => x.Id == batchId
+                && x.OrganizationId == tenants.OrganizationAId && x.InitiatedByMembershipId == tenants.MembershipAId
+                && x.InitiatedByUserId == a1.Id
+                && x.Status == ImportBatchStatus.Completed && x.DetectedCount == 1
+                && x.ProcessedCount == 1 && x.DraftCreatedCount == 1);
+            var invoiceId = await db.ImportResults.Where(x => x.ImportBatchId == batchId
+                && x.Status == ImportResultStatus.Processed).Select(x => x.InvoiceId).SingleOrDefaultAsync();
+            twoLineDraft = invoiceId is not null && await db.Invoices.AnyAsync(x => x.Id == invoiceId
+                && x.Status == InvoiceStatus.Draft && x.Lines.Count == 2);
+            batchCount = await db.ImportBatches.CountAsync(x => x.OrganizationId == tenants.OrganizationAId);
+            noA2Grants = !await db.OrganizationPermissionGrants.AnyAsync(x => x.OrganizationMembershipId == membershipA2.Id);
+        }
+
+        int ownMemberships, otherMemberships;
+        bool ordinaryContext;
+        await using (var connection = await OpenRuntimeConnectionAsync())
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            await SetTenantContextAsync(connection, transaction, a2.Id, tenants.OrganizationAId);
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE "UserId" = @own_user),
+                       count(*) FILTER (WHERE "UserId" IN (@a1_user, @b1_user)),
+                       COALESCE(current_setting('app.organization_membership_management', true), '') <> 'true'
+                FROM public."OrganizationMembership"
+                """, connection, transaction);
+            command.Parameters.AddWithValue("own_user", a2.Id);
+            command.Parameters.AddWithValue("a1_user", a1.Id);
+            command.Parameters.AddWithValue("b1_user", b1.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            ownMemberships = checked((int)reader.GetInt64(0));
+            otherMemberships = checked((int)reader.GetInt64(1));
+            ordinaryContext = reader.GetBoolean(2);
+        }
+
+        LogList("A1", listA1Response.StatusCode, listA1);
+        LogList("A2", listA2Response.StatusCode, listA2);
+        LogList("B1", listB1Response.StatusCode, listB1);
+        output.WriteLine($"HISTORY-RLS|A1|DETAIL|HTTP={(int)detailA1Response.StatusCode};InitiatorMatches={detailA1?.InitiatedBy == a1.Email}");
+        output.WriteLine($"HISTORY-RLS|A2|DETAIL|HTTP={(int)detailA2Response.StatusCode};InitiatorMatches={detailA2?.InitiatedBy == a1.Email}");
+        output.WriteLine($"HISTORY-RLS|B1|DETAIL|HTTP={(int)detailB1Response.StatusCode}");
+        output.WriteLine($"HISTORY-RLS|A2|UPLOAD|HTTP={(int)deniedResponse.StatusCode};NoGrants={noA2Grants}");
+        output.WriteLine($"HISTORY-RLS|RUNTIME|PERSISTENCE|Batch={batchPersisted};TwoLineDraft={twoLineDraft};BatchCount={batchCount}");
+        output.WriteLine($"HISTORY-RLS|A2|MEMBERSHIPS|Own={ownMemberships};Others={otherMemberships};OrdinaryContext={ordinaryContext}");
+
+        var failures = new List<string>();
+        Check(outcome.Status == "Completed" && outcome.TotalOperations == 1 && outcome.ProcessedCount == 1
+            && outcome.RejectedCount == 0 && outcome.DuplicateCount == 0 && outcome.FailedCount == 0, "Resultado de importacion A1");
+        Check(batchPersisted && twoLineDraft && batchCount == 1, "Persistencia del lote y borrador de dos lineas");
+        Check(noA2Grants && deniedResponse.StatusCode == HttpStatusCode.Forbidden, "A2 no puede importar ni tiene concesiones");
+        Check(listA1Response.StatusCode == HttpStatusCode.OK && OwnPage(listA1), "Listado A1");
+        Check(listA2Response.StatusCode == HttpStatusCode.OK && OwnPage(listA2), "Listado A2 compartido y contadores");
+        Check(detailA1Response.StatusCode == HttpStatusCode.OK && OwnDetail(detailA1), "Detalle A1");
+        Check(detailA2Response.StatusCode == HttpStatusCode.OK && OwnDetail(detailA2), "Detalle A2 compartido");
+        Check(listB1Response.StatusCode == HttpStatusCode.OK && listB1 is { TotalCount: 0, Items.Count: 0 }, "Listado B1 aislado");
+        Check(detailB1Response.StatusCode == HttpStatusCode.NotFound, "Detalle B1 aislado");
+        Check(ownMemberships == 1 && otherMemberships == 0 && ordinaryContext, "RLS ordinaria de membresias A2");
+
+        // La desactivación no borra ni oculta la procedencia de una importación histórica.
+        await using (var setup = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(MigratorConnectionString).Options))
+        {
+            var initiator = await setup.Users.SingleAsync(x => x.Id == a1.Id);
+            initiator.IsActive = false;
+            await setup.SaveChangesAsync();
+        }
+        using var inactiveListResponse = await SendPostgresGetAsync(client, cookiesA2, "/api/imports?page=1&pageSize=100");
+        using var inactiveDetailResponse = await SendPostgresGetAsync(client, cookiesA2, $"/api/imports/{batchId}");
+        var inactiveList = inactiveListResponse.StatusCode == HttpStatusCode.OK
+            ? await inactiveListResponse.Content.ReadFromJsonAsync<ImportBatchHistoryPage>() : null;
+        var inactiveDetail = inactiveDetailResponse.StatusCode == HttpStatusCode.OK
+            ? await inactiveDetailResponse.Content.ReadFromJsonAsync<ImportBatchHistoryDetail>() : null;
+        output.WriteLine($"HISTORY-RLS|A2|INACTIVE|ListHTTP={(int)inactiveListResponse.StatusCode};DetailHTTP={(int)inactiveDetailResponse.StatusCode};InitiatorMatches={inactiveDetail?.InitiatedBy == a1.Email}");
+        Check(inactiveListResponse.StatusCode == HttpStatusCode.OK && OwnPage(inactiveList)
+            && inactiveDetailResponse.StatusCode == HttpStatusCode.OK && OwnDetail(inactiveDetail), "Historial tras desactivar iniciador");
+        Assert.True(failures.Count == 0, string.Join("; ", failures));
+
+        bool OwnPage(ImportBatchHistoryPage? page) => page is { TotalCount: 1, TotalPages: 1, Items.Count: 1 }
+            && page.Items[0].Id == batchId && page.Items[0].InitiatedBy == a1.Email
+            && page.Items[0].TotalOperations == 1 && page.Items[0].ProcessedCount == 1
+            && page.Items[0].EmittedCount == 0 && page.Items[0].RejectedCount == 0
+            && page.Items[0].DuplicateCount == 0 && page.Items[0].FailedCount == 0;
+        bool OwnDetail(ImportBatchHistoryDetail? detail) => detail is not null && detail.Id == batchId
+            && detail.InitiatedBy == a1.Email && detail.TotalOperations == 1 && detail.ProcessedCount == 1
+            && detail.DraftCreatedCount == 1 && detail.EmittedCount == 0 && detail.RejectedCount == 0
+            && detail.DuplicateCount == 0 && detail.FailedCount == 0 && detail.Results.Count == 1
+            && detail.Results[0].Status == "Processed" && detail.Results[0].InvoiceId is not null
+            && detail.Results[0].SourceRows.SequenceEqual(new[] { 2, 3 });
+        void Check(bool condition, string description) { if (!condition) failures.Add(description); }
+        void LogList(string actor, HttpStatusCode status, ImportBatchHistoryPage? page)
+            => output.WriteLine($"HISTORY-RLS|{actor}|LIST|HTTP={(int)status};TotalCount={page?.TotalCount};Items={page?.Items.Count};ContainsBatch={page?.Items.Any(x => x.Id == batchId) == true};InitiatorMatches={page?.Items.Any(x => x.Id == batchId && x.InitiatedBy == a1.Email) == true}");
+    }
+
+    [RequiresPostgresRlsFact]
+    [Trait("Category", "ImportInitiatorMigration")]
+    public async Task ImportInitiatorMigrationPreservesHistoryAndRejectsInconsistentReferences()
+    {
+        // Este caso se ejecuta solo en un clúster nuevo, nunca rebaja la base compartida de la suite.
+        await using var owner = await OpenVerifiedMigratorConnectionAsync();
+        await using (var empty = new NpgsqlCommand("SELECT to_regclass('public.\"__EFMigrationsHistory\"') IS NULL", owner))
+            Assert.True((bool)(await empty.ExecuteScalarAsync())!);
+        await using var db = new ApplicationDbContext(new DbContextOptionsBuilder<ApplicationDbContext>()
+            .UseNpgsql(owner).Options);
+        var migrator = db.GetService<IMigrator>();
+        await migrator.MigrateAsync("20261111094651_AddCustomerActivation");
+        Assert.Equal(14, (await db.Database.GetAppliedMigrationsAsync()).Count());
+        var orgA = CreateOrganization("Historial A");
+        var orgB = CreateOrganization("Historial B");
+        var userA = new ApplicationUser { Id = Guid.NewGuid(), UserName = "legacy-a@example.test", Email = "legacy-a@example.test", IsActive = true };
+        var peer = new ApplicationUser { Id = Guid.NewGuid(), UserName = "legacy-peer@example.test", Email = "legacy-peer@example.test", IsActive = true };
+        var userB = new ApplicationUser { Id = Guid.NewGuid(), UserName = "legacy-b@example.test", Email = "legacy-b@example.test", IsActive = true };
+        var memberA = CreateMembership(userA.Id, orgA.Id, "Standard");
+        var memberPeer = CreateMembership(peer.Id, orgA.Id, "Standard");
+        var memberB = CreateMembership(userB.Id, orgB.Id, "Standard");
+        db.Users.AddRange(userA, peer, userB);
+        db.Organizations.AddRange(orgA, orgB);
+        db.OrganizationMemberships.AddRange(memberA, memberPeer, memberB);
+        await db.SaveChangesAsync();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        await InsertLegacyBatch(first, orgA.Id, memberA.Id, ImportBatchStatus.CompletedWithErrors);
+        await InsertLegacyBatch(second, orgB.Id, memberB.Id, ImportBatchStatus.Processing);
+        foreach (var item in new[] { (first, orgA.Id, ImportResultStatus.Rejected), (second, orgB.Id, ImportResultStatus.Pending) })
+            db.ImportResults.Add(new ImportResult
+            {
+                Id = Guid.NewGuid(), ImportBatchId = item.Item1, OrganizationId = item.Item2,
+                OperationId = "legacy-operation", SourceRowsJson = "[2]", Status = item.Item3,
+                ErrorCode = item.Item3 == ImportResultStatus.Rejected ? "legacy-validation" : null,
+                ErrorMessage = item.Item3 == ImportResultStatus.Rejected ? "Incidencia ficticia" : null,
+                CreatedAt = new DateTimeOffset(2026, 11, 1, 10, 0, 0, TimeSpan.Zero),
+                UpdatedAt = new DateTimeOffset(2026, 11, 1, 10, 1, 0, TimeSpan.Zero)
+            });
+        await db.SaveChangesAsync();
+        var batchesBefore = await Snapshot("ImportBatch");
+        var resultsBefore = await Snapshot("ImportResult");
+
+        // Se simula una restauración inconsistente solo en esta base desechable y sin alterar RLS.
+        const string oldForeignKey = "FK_ImportBatch_OrganizationMembership_InitiatedByMembershipId_~";
+        await Execute($"ALTER TABLE public.\"ImportBatch\" DROP CONSTRAINT \"{oldForeignKey}\"");
+        var orphan = Guid.NewGuid();
+        await InsertLegacyBatch(orphan, orgA.Id, Guid.NewGuid(), ImportBatchStatus.Processing);
+        var invalidHistory = await Snapshot("ImportBatch");
+        var failure = await Assert.ThrowsAsync<PostgresException>(() => migrator.MigrateAsync(ImportInitiatorMigrationId));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
+        Assert.Equal(14, (await db.Database.GetAppliedMigrationsAsync()).Count());
+        await using (var column = new NpgsqlCommand("""
+            SELECT count(*) FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='ImportBatch' AND column_name='InitiatedByUserId'
+            """, owner))
+            Assert.Equal(0L, await column.ExecuteScalarAsync());
+        Assert.Equal(invalidHistory, await Snapshot("ImportBatch"));
+        Assert.Equal(resultsBefore, await Snapshot("ImportResult"));
+        output.WriteLine("HISTORY-RLS|MIGRATION|ABORT|Rejected=True;History=14;ColumnRolledBack=True;RowsPreserved=True");
+
+        await using (var remove = new NpgsqlCommand("DELETE FROM public.\"ImportBatch\" WHERE \"Id\"=@id", owner))
+        {
+            remove.Parameters.AddWithValue("id", orphan);
+            Assert.Equal(1, await remove.ExecuteNonQueryAsync());
+        }
+        await Execute($"""
+            ALTER TABLE public."ImportBatch" ADD CONSTRAINT "{oldForeignKey}"
+            FOREIGN KEY ("InitiatedByMembershipId", "OrganizationId")
+            REFERENCES public."OrganizationMembership" ("Id", "OrganizationId") ON DELETE RESTRICT
+            """);
+        await migrator.MigrateAsync(ImportInitiatorMigrationId);
+        Assert.Equal(MigrationIdsThrough15,
+            (await db.Database.GetAppliedMigrationsAsync()).ToArray());
+        Assert.Equal(batchesBefore, await Snapshot("ImportBatch"));
+        Assert.Equal(resultsBefore, await Snapshot("ImportResult"));
+        var restored = await db.ImportBatches.AsNoTracking().OrderBy(x => x.Id).ToListAsync();
+        Assert.Equal(userA.Id, restored.Single(x => x.Id == first).InitiatedByUserId);
+        Assert.Equal(userB.Id, restored.Single(x => x.Id == second).InitiatedByUserId);
+        output.WriteLine("HISTORY-RLS|MIGRATION|BACKFILL|History=15;Batches=2;Results=2;InitiatorsMatch=True;RowsPreserved=True");
+
+        foreach (var pair in new[] { (memberA.Id, peer.Id), (memberA.Id, userB.Id), (memberB.Id, userA.Id) })
+        {
+            await using var runtime = await OpenRuntimeConnectionAsync();
+            await using var tx = await runtime.BeginTransactionAsync();
+            await SetTenantContextAsync(runtime, tx, userA.Id, orgA.Id);
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO public."ImportBatch"
+                ("Id","OrganizationId","InitiatedByMembershipId","InitiatedByUserId","ReceivedAt","FileName","FileFormat",
+                 "Status","DetectedCount","ProcessedCount","DraftCreatedCount","RejectedCount","DuplicateCount","FailedCount")
+                VALUES (@id,@org,@member,@actor,@received,'invalid.csv','CSV',0,0,0,0,0,0,0)
+                """, runtime, tx);
+            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("org", orgA.Id);
+            insert.Parameters.AddWithValue("member", pair.Item1);
+            insert.Parameters.AddWithValue("actor", pair.Item2);
+            insert.Parameters.AddWithValue("received", DateTimeOffset.UtcNow);
+            var rejected = await Assert.ThrowsAsync<PostgresException>(async () => { await insert.ExecuteNonQueryAsync(); });
+            Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, rejected.SqlState);
+        }
+        output.WriteLine("HISTORY-RLS|MIGRATION|CONSTRAINTS|IncompatibleReferencesRejected=3;RuntimeRole=True");
+        AuditEvidence("18", "HISTORY", "From=14;To=15;Migration16=False");
+
+        async Task Execute(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, owner);
+            await command.ExecuteNonQueryAsync();
+        }
+        async Task<string[]> Snapshot(string table)
+        {
+            if (table is not ("ImportBatch" or "ImportResult")) throw new ArgumentException(nameof(table));
+            await using var command = new NpgsqlCommand($"SELECT (to_jsonb(r) - 'InitiatedByUserId')::text FROM public.\"{table}\" r ORDER BY \"Id\"", owner);
+            await using var reader = await command.ExecuteReaderAsync();
+            var rows = new List<string>();
+            while (await reader.ReadAsync()) rows.Add(reader.GetString(0));
+            return rows.ToArray();
+        }
+        async Task InsertLegacyBatch(Guid id, Guid org, Guid member, ImportBatchStatus status)
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO public."ImportBatch"
+                ("Id","OrganizationId","InitiatedByMembershipId","ReceivedAt","CompletedAt","FileName","FileFormat",
+                 "Status","DetectedCount","ProcessedCount","DraftCreatedCount","RejectedCount","DuplicateCount","FailedCount")
+                VALUES (@id,@org,@member,@received,CASE WHEN @status=4 THEN @received + interval '1 minute' ELSE NULL END,
+                        'legacy.csv','CSV',@status,1,0,0,CASE WHEN @status=4 THEN 1 ELSE 0 END,0,0)
+                """, owner);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("org", org);
+            command.Parameters.AddWithValue("member", member);
+            command.Parameters.AddWithValue("received", new DateTimeOffset(2026, 11, 1, 10, 0, 0, TimeSpan.Zero));
+            command.Parameters.AddWithValue("status", (int)status);
+            await command.ExecuteNonQueryAsync();
+        }
     }
 
     private static byte[] ImportCsv(params string[] rows)
@@ -3030,7 +3776,7 @@ public sealed class PostgresRlsIntegrationTests
         return await client.SendAsync(request);
     }
 
-    private static async Task PrepareDatabaseAsync()
+    private static async Task<NpgsqlConnection> OpenVerifiedMigratorConnectionAsync()
     {
         const string clusterPrefix = "tfg-rls-native-";
         if (Environment.GetEnvironmentVariable("TFG_RLS_TEST_MODE") != "native")
@@ -3052,14 +3798,27 @@ public sealed class PostgresRlsIntegrationTests
         if (string.IsNullOrWhiteSpace(runtimeBuilder.Password))
             throw new InvalidOperationException("La contraseña temporal del runtime no está configurada.");
 
-        await using var owner = new NpgsqlConnection(MigratorConnectionString);
         await using (var connection = await OpenRuntimeConnectionAsync())
         {
             await VerifyTemporaryConnectionAsync(connection, runtimeBuilder.Port, clusterName, RuntimeRole, RuntimeRole);
         }
+        var owner = new NpgsqlConnection(MigratorConnectionString);
+        try
+        {
+            await owner.OpenAsync();
+            await VerifyTemporaryConnectionAsync(owner, runtimeBuilder.Port, clusterName, MigratorRole, OwnerRole);
+            return owner;
+        }
+        catch
+        {
+            await owner.DisposeAsync();
+            throw;
+        }
+    }
 
-        await owner.OpenAsync();
-        await VerifyTemporaryConnectionAsync(owner, runtimeBuilder.Port, clusterName, MigratorRole, OwnerRole);
+    private static async Task PrepareDatabaseAsync()
+    {
+        await using var owner = await OpenVerifiedMigratorConnectionAsync();
         var options = new DbContextOptionsBuilder<ApplicationDbContext>()
             .UseNpgsql(
                 owner,
@@ -3071,23 +3830,7 @@ public sealed class PostgresRlsIntegrationTests
             await dbContext.Database.MigrateAsync();
         }
 
-        var expectedMigrations = new[]
-        {
-            "20261102103234_InitialIdentityAndOrganization",
-            "20261102123832_EnableOrganizationRls",
-            "20261102142620_AddOrganizationPermissionGrants",
-            "20261103120000_RestrictOrganizationMembershipRead",
-            "20261103155133_AddCustomer",
-            "20261103161726_AddProduct",
-            "20261103163720_AddBillingRulesAndInvoiceSeries",
-            "20261103183201_AddInvoiceDrafts",
-            "20261105172729_TransactionalInvoiceIssuance",
-            "20261105182639_InvoiceRectificationAndCancellation",
-            "20261105200545_AddInvoiceImportPersistence",
-            "20261107175927_AddImportResultFailures",
-            "20261108121921_AddImportResultErrorDetails",
-            "20261111094651_AddCustomerActivation"
-        };
+        var expectedMigrations = MigrationIdsThrough15.Append(AuditIntegrityMigrationId).Append(InvoiceIntegrityMigrationId).ToArray();
         await using (var migrationsCommand = new NpgsqlCommand(
             "SELECT \"MigrationId\" FROM public.\"__EFMigrationsHistory\" ORDER BY \"MigrationId\"",
             owner))
@@ -3286,6 +4029,8 @@ public sealed class PostgresRlsIntegrationTests
         var series = await owner.InvoiceSeries.SingleAsync(x => x.Id == seriesId);
         Assert.Equal(InvoiceStatus.Draft, invoice.Status);
         Assert.Null(invoice.Number);
+        Assert.Null(invoice.IntegrityVersion);
+        Assert.Null(invoice.IntegrityHash);
         Assert.Equal(1L, series.NextNumber);
         Assert.False(await owner.AuditEvents.AnyAsync(x => x.EntityId == invoiceId));
     }
@@ -4072,25 +4817,6 @@ public sealed class PostgresRlsIntegrationTests
             _databaseConfiguration.Dispose();
         }
 
-    }
-
-    private sealed class RejectOrganizationAuditPayload : SaveChangesInterceptor
-    {
-        public bool Enabled { get; set; } = true;
-        public bool Triggered { get; private set; }
-
-        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
-            InterceptionResult<int> result, CancellationToken cancellationToken = default)
-        {
-            var audit = eventData.Context!.ChangeTracker.Entries<AuditEvent>()
-                .SingleOrDefault(x => x.State == EntityState.Added && x.Entity.EventType == "Organization.ContactUpdated");
-            if (Enabled && audit is not null)
-            {
-                Triggered = true;
-                audit.Entity.DataJson = "{";
-            }
-            return ValueTask.FromResult(result);
-        }
     }
 
     private sealed class FailBasicAssignment : SaveChangesInterceptor

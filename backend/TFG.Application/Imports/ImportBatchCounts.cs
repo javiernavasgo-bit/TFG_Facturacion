@@ -3,16 +3,20 @@ using TFG.Domain.Entities;
 namespace TFG.Application.Imports;
 
 /// <summary>
-/// Derives mutually exclusive outcome counters from result states. Detected includes pending
-/// and processing items; only terminal batches satisfy the sum-of-outcomes invariant.
+/// Calcula los contadores de resultados a partir de sus estados, que son
+/// mutuamente excluyentes. El total de elementos detectados incluye también
+/// los pendientes y los que están en procesamiento. Solo los lotes finalizados
+/// cumplen la condición de que la suma de los resultados coincida con el total.
 /// </summary>
 public sealed record ImportBatchCounts(
     int Detected, int Processed, int Drafts, int Rejected, int Duplicates, int Failed,
     ImportBatchStatus? TerminalStatus)
 {
     /// <summary>
-    /// Applies one terminal result transition and its batch counter together in the current unit
-    /// of work. Callers must also protect the persisted result transition against races.
+    /// Aplica conjuntamente el cambio de un resultado a su estado final y la
+    /// actualización del contador correspondiente, dentro de la unidad de trabajo
+    /// actual. El código que llama a este método también debe proteger el cambio
+    /// de estado almacenado frente a modificaciones concurrentes.
     /// </summary>
     public static bool TryApplyTerminalTransition(
         ImportBatch batch, ImportResult result, ImportResultStatus terminalStatus)

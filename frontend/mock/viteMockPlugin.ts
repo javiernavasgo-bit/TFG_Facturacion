@@ -54,7 +54,7 @@ export function importMockPlugin(): Plugin {
         }
 
         if (url.pathname.startsWith('/api/')) {
-          // Drain request bytes without parsing or retaining the selected file.
+          // Consumimos los datos de la petición sin analizar ni conservar el archivo seleccionado.
           request.resume()
           const result = runtime.handle(request.method ?? 'GET', url.pathname, url.search)
           return sendJson(response, result.status, result.body)

@@ -1,5 +1,36 @@
 # Pendientes técnicos y supuestos — especificación v2.6
 
+## Lectura de las evidencias históricas (integración 2026-12-16)
+
+Los apartados fechados describen el estado de aquella revisión, no el estado actual de una base de datos. La publicación integrada contiene 17 migraciones y las pruebas de historial, canonicalización, auditoría, facturas e importación concurrente. Los resultados del desarrollo y de la instalación pública anterior no se atribuyen automáticamente a esta integración. Las nuevas comprobaciones y sus límites se indican en el README. No se consulta ni actualiza la base habitual durante esta integración.
+
+## Registro histórico del desarrollo posterior
+
+## RF09-3A — implementada, validación PostgreSQL pendiente (2026-11-24)
+
+- Se han incorporado el sellado de facturas/relaciones y la migración 17 `20261124125202_AddInvoiceIntegrity`, sin aplicarla a la base habitual. No declarar la fase completada hasta ejecutar las pruebas PostgreSQL obligatorias.
+- El entorno de Codex recibe acceso denegado de CIM al identificar procesos. No se arrancan clústeres sin esa garantía. Ejecutar las campañas desde la sesión habitual de Windows: integridad de facturas, RLS, canonicalización, auditoría e histórica, cada una en un clúster independiente; después, preflight con migraciones.
+- La API actual requiere el esquema 17. No arrancarla sobre la base habitual hasta autorizar un despliegue coordinado, completar la validación aislada y verificar la copia. RF09-3B no está implementada.
+- El responsable comunica que RF09-2 ya está desplegado. Los párrafos de RF09-2 siguientes conservan la evidencia y los pendientes de aquella revisión; no constituyen una nueva comprobación del estado actual de PostgreSQL.
+
+## RF09-2 — revisión técnica anterior al despliegue (2026-11-24)
+
+- La migración 16 y sus escenarios de aceptación están validados: auditoría 1/1, RLS 28/28, PG-CAN 4/4 e histórica 14→15 1/1, sin fallos ni omisiones. El migrador supera preflight, aplicación de 16 y repetición sin pendientes. La comparación antes/después conserva las 50 políticas con las mismas definiciones. Compilación, modelo/snapshot y 348 pruebas sin PostgreSQL son satisfactorios por separado.
+- Los seis clústeres utilizados (incluida la repetición de auditoría para ampliar la cobertura) fueron detenidos y eliminados; la inspección posterior no encontró recursos asociados. La evidencia y los límites están en la matriz y en `artifacts/diagnostics/rf09-2b/validation-summary.json`. No se ha ejecutado `Down` de la migración 16; eliminar sus columnas perdería las huellas.
+- El esquema habitual sigue siendo el de 15 migraciones según la información del responsable; no se ha consultado ni modificado. No iniciar la API actual contra él. La aplicación de la migración requiere otra autorización y coordinación del backend.
+- RF09-2C revisó el conjunto y repitió compilación y 348/348 pruebas sin PostgreSQL, sin fallos ni omisiones. Reutiliza los TRX recientes de RF09-2B; no se repitió PostgreSQL ni se modificó código funcional. El veredicto es «lista con condiciones pendientes»: verificar el destino real, la copia y su recuperabilidad mediante el procedimiento establecido, coordinar versiones y obtener autorización de despliegue.
+- El `preflight` independiente exige una base sin historial; una actualización utiliza el preflight interno de `migrate-development`, que comprueba el historial conocido y puede escribir inmediatamente después. No tratarlo como ensayo sin cambios. El README distingue ahora instalación inicial y actualización, sin modificar el migrador.
+- No se ha inspeccionado la unidad externa ni localizado en el repositorio revisado un procedimiento específico de copia/restauración de la base habitual. Antes del despliegue, el responsable debe identificar el procedimiento vigente y la evidencia de verificación; no se sustituyen por comandos inventados ni restauraciones automáticas.
+- No se han implementado verificadores públicos, sellos de documentos/importaciones ni encadenamiento. Una huella independiente no demuestra autoría ni ausencia de borrados privilegiados. RF09-3/RF09-4 requieren otra autorización.
+
+## Incidencia A2: historial compartido de importaciones — cerrada y validada 2026-11-23
+
+- El problema era que A2 recibía un listado sin elementos y un detalle 404 para lotes de A1, de su misma empresa: el enlace con la membresía iniciadora quedaba filtrado por RLS-02. IMP-HIST-01 lo resuelve consultando Identity mediante `ImportBatch.InitiatedByUserId`, con integridad compuesta de membresía/organización/usuario, sin ampliar permisos ni cambiar políticas.
+- La regresión confirma que A2 ve lote, detalle e iniciador, también tras desactivar la cuenta iniciadora; B1 no accede; A2 recibe 403 al importar y no obtiene lectura de membresías ajenas.
+- La migración `20261123083747_AddImportBatchInitiatedByUserId` está aplicada a `tfg_facturacion`. El responsable del proyecto ha confirmado 15 migraciones, columna obligatoria, restricciones válidas y conservación de las 50 políticas RLS en 20 tablas, con definiciones iguales antes y después. Estas comprobaciones son distintas de las pruebas aisladas y no se han repetido al documentar el cierre.
+- La revisión de cierre acredita **98/98 pruebas**, sin fallos ni omisiones: 69 sin PostgreSQL, 28 PostgreSQL/RLS y 1 ensayo histórico de migración. El preflight también superó la aplicación de 15 migraciones y la repetición sin pendientes en otro clúster temporal. Las referencias locales y el alcance se recogen en la [matriz de trazabilidad](MATRIZ_TRAZABILIDAD.md#historial-compartido-e-integridad-del-iniciador--2026-11-23).
+- Sigue pendiente la validación visual del historial en el frontend como comprobación complementaria; no es un fallo de la corrección ni reabre A2. El ensayo de `Down` tampoco se ha ejecutado. Este cierre no declara completos RF-07/RF-10 ni resuelve otros pendientes de cálculo, usuarios o auditoría.
+
 La especificación funcional v2.6 cierra los criterios funcionales del prototipo indicados abajo. Este documento mantiene los aspectos de diseño técnico e implementación pendientes; no autoriza a inventar requisitos ni reabrir decisiones aprobadas.
 
 ## Decisiones funcionales cerradas para el prototipo

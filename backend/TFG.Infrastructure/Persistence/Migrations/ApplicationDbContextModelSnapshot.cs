@@ -172,6 +172,13 @@ namespace TFG.Infrastructure.Persistence.Migrations
                         .HasMaxLength(80)
                         .HasColumnType("character varying(80)");
 
+                    b.Property<string>("IntegrityHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<short?>("IntegrityVersion")
+                        .HasColumnType("smallint");
+
                     b.Property<DateTimeOffset>("OccurredAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -182,7 +189,10 @@ namespace TFG.Infrastructure.Persistence.Migrations
 
                     b.HasIndex("OrganizationId", "OccurredAt");
 
-                    b.ToTable("AuditEvent", (string)null);
+                    b.ToTable("AuditEvent", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_AuditEvent_Integrity", "(\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL)\nOR (\"IntegrityVersion\" IS NOT NULL AND \"IntegrityVersion\" = 1\n    AND \"IntegrityHash\" IS NOT NULL AND \"IntegrityHash\" ~ '^[0-9a-f]{64}$')");
+                        });
                 });
 
             modelBuilder.Entity("TFG.Domain.Entities.BillingRuleVersion", b =>
@@ -363,6 +373,9 @@ namespace TFG.Infrastructure.Persistence.Migrations
                     b.Property<Guid>("InitiatedByMembershipId")
                         .HasColumnType("uuid");
 
+                    b.Property<Guid>("InitiatedByUserId")
+                        .HasColumnType("uuid");
+
                     b.Property<Guid>("OrganizationId")
                         .HasColumnType("uuid");
 
@@ -380,11 +393,11 @@ namespace TFG.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("InitiatedByMembershipId", "OrganizationId");
-
                     b.HasIndex("OrganizationId", "ReceivedAt")
                         .IsDescending(false, true)
                         .HasDatabaseName("IX_ImportBatch_Organization_ReceivedAt");
+
+                    b.HasIndex("InitiatedByMembershipId", "OrganizationId", "InitiatedByUserId");
 
                     b.ToTable("ImportBatch", null, t =>
                         {
@@ -583,6 +596,13 @@ namespace TFG.Infrastructure.Persistence.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<string>("IntegrityHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<short?>("IntegrityVersion")
+                        .HasColumnType("smallint");
+
                     b.Property<DateOnly>("InvoiceDate")
                         .HasColumnType("date");
 
@@ -691,6 +711,10 @@ namespace TFG.Infrastructure.Persistence.Migrations
                     b.ToTable("Invoice", null, t =>
                         {
                             t.HasCheckConstraint("CK_Invoice_DocumentTypeAndRelatedInvoice", "(\"DocumentType\" = 0 AND \"RelatedInvoiceId\" IS NULL) OR (\"DocumentType\" = 1 AND \"RelatedInvoiceId\" IS NOT NULL)");
+
+                            t.HasCheckConstraint("CK_Invoice_DraftWithoutIntegrity", "\"Status\" <> 0 OR (\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL)");
+
+                            t.HasCheckConstraint("CK_Invoice_Integrity", "(\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL) OR (\"IntegrityVersion\" IS NOT NULL AND \"IntegrityVersion\" = 1 AND \"IntegrityHash\" IS NOT NULL AND \"IntegrityHash\" ~ '^[0-9a-f]{64}$')");
 
                             t.HasCheckConstraint("CK_Invoice_IssuedTypeSnapshot", "(\"Status\" = 0 AND \"DocumentTypeSnapshot\" IS NULL) OR (\"Status\" = 1 AND \"DocumentTypeSnapshot\" = CASE \"DocumentType\" WHEN 0 THEN 'Ordinary' WHEN 1 THEN 'Rectifying' END)");
                         });
@@ -806,6 +830,13 @@ namespace TFG.Infrastructure.Persistence.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)");
 
+                    b.Property<string>("IntegrityHash")
+                        .HasMaxLength(64)
+                        .HasColumnType("varchar(64)");
+
+                    b.Property<short?>("IntegrityVersion")
+                        .HasColumnType("smallint");
+
                     b.Property<Guid>("OrganizationId")
                         .HasColumnType("uuid");
 
@@ -837,6 +868,8 @@ namespace TFG.Infrastructure.Persistence.Migrations
 
                     b.ToTable("InvoiceRelation", null, t =>
                         {
+                            t.HasCheckConstraint("CK_InvoiceRelation_Integrity", "(\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL) OR (\"IntegrityVersion\" IS NOT NULL AND \"IntegrityVersion\" = 1 AND \"IntegrityHash\" IS NOT NULL AND \"IntegrityHash\" ~ '^[0-9a-f]{64}$')");
+
                             t.HasCheckConstraint("CK_InvoiceRelation_TypeAndTarget", "(\"RelationType\" = 0 AND \"CorrectiveInvoiceId\" IS NULL) OR (\"RelationType\" = 1 AND \"CorrectiveInvoiceId\" IS NOT NULL)");
                         });
                 });
@@ -1059,6 +1092,9 @@ namespace TFG.Infrastructure.Persistence.Migrations
                         .HasColumnType("uuid");
 
                     b.HasKey("Id");
+
+                    b.HasAlternateKey("Id", "OrganizationId", "UserId")
+                        .HasName("AK_OrganizationMembership_Initiator");
 
                     b.HasIndex("OrganizationId")
                         .IsUnique()
@@ -1444,10 +1480,11 @@ namespace TFG.Infrastructure.Persistence.Migrations
 
                     b.HasOne("TFG.Domain.Entities.OrganizationMembership", null)
                         .WithMany()
-                        .HasForeignKey("InitiatedByMembershipId", "OrganizationId")
-                        .HasPrincipalKey("Id", "OrganizationId")
+                        .HasForeignKey("InitiatedByMembershipId", "OrganizationId", "InitiatedByUserId")
+                        .HasPrincipalKey("Id", "OrganizationId", "UserId")
                         .OnDelete(DeleteBehavior.Restrict)
-                        .IsRequired();
+                        .IsRequired()
+                        .HasConstraintName("FK_ImportBatch_Initiator");
                 });
 
             modelBuilder.Entity("TFG.Domain.Entities.ImportResult", b =>

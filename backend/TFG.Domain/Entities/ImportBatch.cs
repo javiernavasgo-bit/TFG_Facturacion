@@ -15,6 +15,7 @@ public sealed class ImportBatch
     public Guid Id { get; set; }
     public Guid OrganizationId { get; set; }
     public Guid InitiatedByMembershipId { get; set; }
+    public Guid InitiatedByUserId { get; set; }
     public DateTimeOffset ReceivedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public string FileName { get; set; } = null!;

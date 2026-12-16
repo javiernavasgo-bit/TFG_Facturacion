@@ -1,5 +1,16 @@
-﻿Set-StrictMode -Version Latest
+﻿[CmdletBinding()]
+param(
+    [switch] $VerifyImportInitiatorMigration,
+    [switch] $VerifyCanonicalPersistence,
+    [switch] $VerifyAuditIntegrity,
+    [switch] $VerifyInvoiceIntegrity
+)
+
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if (([int][bool]$VerifyImportInitiatorMigration + [int][bool]$VerifyCanonicalPersistence + [int][bool]$VerifyAuditIntegrity + [int][bool]$VerifyInvoiceIntegrity) -gt 1) {
+    throw 'Las campañas histórica, canónica, de auditoría y de facturas no se pueden combinar.'
+}
 function ConvertTo-CanonicalLocalPath([string] $Path) {
     $Path = $Path.Replace('/', '\')
     if ($Path -notmatch '^[A-Za-z]:\\' -or $Path -match '[%"!]' -or
@@ -34,7 +45,8 @@ function ConvertFrom-PostgresOutput([byte[]] $Bytes) {
 
 function Invoke-IsolatedProcess(
     [string] $Phase, [string] $Executable, [string[]] $Arguments,
-    [hashtable] $Environment = @{}, [string] $InputText, [switch] $ReturnResult
+    [hashtable] $Environment = @{}, [string] $InputText, [switch] $ReturnResult,
+    [ValidateRange(1, 1800)] [int] $TimeoutSeconds = 120
 ) {
     $name = Split-Path -Leaf $Executable
     Write-Host "[$Phase] $name"
@@ -55,6 +67,7 @@ function Invoke-IsolatedProcess(
     }
     foreach ($key in $Environment.Keys) { $start.EnvironmentVariables[$key] = $Environment[$key] }
     $process = [Diagnostics.Process]::Start($start)
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
     $streams = @()
     try {
         $streams = @(
@@ -88,6 +101,13 @@ function Invoke-IsolatedProcess(
             if (-not $drain -and $process.WaitForExit(20)) {
                 # Un descendiente puede mantener una tubería abierta cuando termina pg_ctl.
                 $drain = [Diagnostics.Stopwatch]::StartNew()
+            }
+            elseif (-not $drain -and $elapsed.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                if ($process.HasExited) { $drain = [Diagnostics.Stopwatch]::StartNew() }
+                else {
+                    $script:nativeProcessTimedOut = $true
+                    throw "[$Phase] $name agotó $TimeoutSeconds segundos; PID propio $($process.Id) todavía activo. Se conservan los recursos."
+                }
             }
             elseif ($drain) { Start-Sleep -Milliseconds 10 }
         } until ($drain -and (($null -eq $streams[0].Read -and $null -eq $streams[1].Read) -or
@@ -171,6 +191,67 @@ function Get-TestResult([string] $Path) {
     $counts
 }
 
+function Save-TestEvidence([string] $Path) {
+    Assert-RunDirectory
+    Assert-LocalPath $Path
+    $settings = [Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $reader = [Xml.XmlReader]::Create($Path, $settings)
+    try { $report = [Xml.XmlDocument]::new(); $report.Load($reader) }
+    finally { $reader.Dispose() }
+    $ns = [Xml.XmlNamespaceManager]::new($report.NameTable)
+    $uri = 'http://microsoft.com/schemas/VisualStudio/TeamTest/2010'
+    $ns.AddNamespace('t', $uri)
+    $destination = $repositoryRoot
+    foreach ($part in @('artifacts', 'diagnostics', $runId)) {
+        Assert-LocalPath $destination
+        $destination = Join-Path $destination $part
+        if (-not (Test-Path -LiteralPath $destination)) { New-Item -ItemType Directory -Path $destination | Out-Null }
+        Assert-LocalPath $destination
+    }
+    $evidencePath = Join-Path $destination $resultName
+    if (Test-Path -LiteralPath $evidencePath) { throw 'No se sobrescribe evidencia anterior.' }
+    $writerSettings = [Xml.XmlWriterSettings]::new()
+    $writerSettings.Encoding = [Text.UTF8Encoding]::new($false)
+    $writerSettings.Indent = $true
+    $writer = [Xml.XmlWriter]::Create($evidencePath, $writerSettings)
+    try {
+        # Se conservan resultados y contadores, no rutas, volcados, credenciales ni trazas completas.
+        $writer.WriteStartDocument()
+        $writer.WriteStartElement('TestRun', $uri)
+        $writer.WriteStartElement('Results', $uri)
+        foreach ($result in $report.SelectNodes('/t:TestRun/t:Results/t:UnitTestResult', $ns)) {
+            $writer.WriteStartElement('UnitTestResult', $uri)
+            foreach ($attribute in @('testName', 'outcome', 'duration')) {
+                $writer.WriteAttributeString($attribute, $result.GetAttribute($attribute))
+            }
+            $writer.WriteStartElement('Output', $uri)
+            $safeLines = @($result.SelectNodes('.//t:StdOut', $ns) | ForEach-Object {
+                $_.InnerText -split '\r?\n' | Where-Object { $_ -cmatch '^HISTORY-RLS\|[A-Z0-9]+\|[A-Z]+\|[A-Za-z0-9=; .-]+$' }
+            })
+            $writer.WriteElementString('StdOut', $uri, ($safeLines -join [Environment]::NewLine))
+            foreach ($line in $safeLines) { Write-Host $line }
+            $writer.WriteEndElement()
+            $writer.WriteEndElement()
+        }
+        $writer.WriteEndElement()
+        $summary = $report.SelectSingleNode('/t:TestRun/t:ResultSummary', $ns)
+        $writer.WriteStartElement('ResultSummary', $uri)
+        $writer.WriteAttributeString('outcome', $summary.GetAttribute('outcome'))
+        $writer.WriteStartElement('Counters', $uri)
+        foreach ($attribute in @('total', 'executed', 'passed', 'failed', 'notExecuted')) {
+            $writer.WriteAttributeString($attribute, $summary.SelectSingleNode('t:Counters', $ns).GetAttribute($attribute))
+        }
+        $writer.WriteEndElement()
+        $writer.WriteEndElement()
+        $writer.WriteEndElement()
+        $writer.WriteEndDocument()
+    }
+    finally { $writer.Dispose() }
+    Write-Host "Evidencia TRX saneada conservada: $evidencePath"
+}
+
 function Assert-RunDirectory {
     Assert-LocalPath $runDirectory
     if ([IO.Path]::GetDirectoryName($runDirectory) -ine $privateRoot -or
@@ -192,12 +273,55 @@ function Get-Listeners {
         Where-Object { $_.LocalPort -eq $port }
 }
 
-function Assert-PostmasterExited([int] $ServerPid) {
-    if ((Get-CimInstance Win32_Process -Filter "ProcessId = $ServerPid") -or
-        @(Get-NetTCPConnection -State Listen -ErrorAction Stop |
-            Where-Object OwningProcess -eq $ServerPid).Count -ne 0) {
-        throw 'No se pudo confirmar la salida del PID y de todos sus listeners.'
+function Assert-CleanupRunDirectory {
+    try { Assert-RunDirectory }
+    catch { throw "Identidad del directorio no verificada: $($_.Exception.Message)" }
+}
+
+function Get-RunProcessState($Known, $Current) {
+    if ($null -eq $Current) { return 'Finalizado' }
+    if ($Known.CreationDate -isnot [datetime] -or $Current.CreationDate -isnot [datetime]) {
+        return 'Indeterminado'
     }
+    # Una fecha posterior acredita que el PID ya corresponde a otro proceso.
+    if ($Current.CreationDate -gt $Known.CreationDate) { return 'Finalizado' }
+    if ($Known.Exited -or $Current.CreationDate -ne $Known.CreationDate -or $Known.UncertainParent -or
+        -not $Current.ExecutablePath) { return 'Indeterminado' }
+    try { $actual = ConvertTo-CanonicalLocalPath $Current.ExecutablePath }
+    catch { return 'Indeterminado' }
+    if (-not [string]::Equals($actual, $Known.ExecutablePath, [StringComparison]::OrdinalIgnoreCase)) {
+        return 'Indeterminado'
+    }
+    return 'Activo'
+}
+
+function Register-RunProcess($Process, [bool] $UncertainParent = $false) {
+    $existing = @($script:runProcessRegistry | Where-Object {
+        $_.ProcessId -eq $Process.ProcessId -and $_.CreationDate -eq $Process.CreationDate
+    })
+    if ($existing.Count -eq 0) {
+        $script:runProcessRegistry.Add([pscustomobject]@{
+            ProcessId = $Process.ProcessId
+            CreationDate = $Process.CreationDate
+            ExecutablePath = ConvertTo-CanonicalLocalPath $postgres
+            UncertainParent = $UncertainParent
+            Exited = $false
+            ExitObservedAt = $null
+        })
+    }
+}
+
+function Test-RunProcessArguments($Process) {
+    if (-not $Process.CommandLine) { return $false }
+    $runArgument = '(?:^|\s)cluster_name=' + [regex]::Escape($runId) + '(?=\s|$)'
+    if ($Process.CommandLine -cmatch $runArgument) { return $true }
+    $arguments = [regex]::Matches($Process.CommandLine, '(?:^|\s)-D\s+(?:"([^"]+)"|([^\s"]+))(?=\s|$)')
+    if ($arguments.Count -ne 1) { return $false }
+    try {
+        $actual = ConvertTo-CanonicalLocalPath ($arguments[0].Groups[1].Value + $arguments[0].Groups[2].Value)
+        return [string]::Equals($actual, (ConvertTo-CanonicalLocalPath $dataDirectory), [StringComparison]::OrdinalIgnoreCase)
+    }
+    catch { return $false }
 }
 
 function Get-OwnedPostmaster {
@@ -247,13 +371,82 @@ function Get-OwnedPostmaster {
 }
 
 function Get-RunProcesses {
-    Get-CimInstance Win32_Process -Filter "Name = 'postgres.exe'" |
-        Where-Object {
-            ($_.CreationDate -isnot [datetime] -or $_.CreationDate -ge $initializedAt) -and (
-                -not $_.CommandLine -or $_.CommandLine.Contains($runId) -or
-                $_.CommandLine.Replace('/', '\').IndexOf($dataDirectory, [StringComparison]::OrdinalIgnoreCase) -ge 0
-            )
+    # Incluir los PID conocidos permite detectar su reutilización incluso por otro ejecutable.
+    $filter = "Name = 'postgres.exe'"
+    foreach ($knownId in @($script:runProcessRegistry | Select-Object -ExpandProperty ProcessId -Unique)) {
+        $filter += ' OR ProcessId = ' + [int]$knownId
+    }
+    try { $snapshot = @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop) }
+    catch { throw "Error de consulta de procesos (CIM): $($_.Exception.Message)" }
+    $byId = @{}
+    foreach ($item in $snapshot) { $byId[[int]$item.ProcessId] = $item }
+    if ($verifiedServer) { Register-RunProcess $verifiedServer }
+    foreach ($item in $snapshot) {
+        if ($item.Name -ieq 'postgres.exe' -and (Test-RunProcessArguments $item)) {
+            Register-RunProcess $item
         }
+    }
+    # El parentesco solo se usa con un padre previamente identificado, no por proximidad temporal.
+    do {
+        $previousCount = $script:runProcessRegistry.Count
+        foreach ($item in $snapshot) {
+            if ($item.Name -ine 'postgres.exe') { continue }
+            foreach ($parent in @($script:runProcessRegistry | Where-Object { $_.ProcessId -eq $item.ParentProcessId })) {
+                if ($parent.CreationDate -isnot [datetime] -or
+                    ($item.CreationDate -is [datetime] -and $item.CreationDate -lt $parent.CreationDate)) { continue }
+                if ($parent.Exited -and $item.CreationDate -is [datetime] -and
+                    $item.CreationDate -gt $parent.ExitObservedAt) { continue }
+                $currentParent = $byId[[int]$parent.ProcessId]
+                if ($currentParent -and $currentParent.CreationDate -is [datetime] -and
+                    $currentParent.CreationDate -gt $parent.CreationDate -and
+                    ($item.CreationDate -isnot [datetime] -or $item.CreationDate -ge $currentParent.CreationDate)) { continue }
+                $parentState = Get-RunProcessState $parent $currentParent
+                Register-RunProcess $item ($parentState -ne 'Activo')
+            }
+        }
+    } while ($script:runProcessRegistry.Count -gt $previousCount)
+    foreach ($known in $script:runProcessRegistry) {
+        $state = Get-RunProcessState $known $byId[[int]$known.ProcessId]
+        if ($state -eq 'Finalizado') {
+            if (-not $known.Exited) { $known.ExitObservedAt = Get-Date }
+            $known.Exited = $true
+        }
+        else {
+            $current = $byId[[int]$known.ProcessId]
+            $detail = 'Identidad coincidente'
+            if ($state -eq 'Indeterminado') {
+                if ($known.CreationDate -isnot [datetime] -or $current.CreationDate -isnot [datetime]) {
+                    $detail = 'Fecha de creacion no disponible'
+                }
+                elseif ($known.Exited) { $detail = 'Observaciones de salida contradictorias' }
+                elseif ($current.CreationDate -ne $known.CreationDate) { $detail = 'Fecha de creacion incompatible' }
+                elseif ($known.UncertainParent) { $detail = 'Parentesco no acreditado' }
+                else { $detail = 'Ejecutable no verificable' }
+            }
+            [pscustomobject]@{ ProcessId = $known.ProcessId; State = $state; Detail = $detail }
+        }
+    }
+}
+
+function Wait-RunProcessesExited([int] $TimeoutSeconds = 10) {
+    $watch = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $remaining = @(Get-RunProcesses)
+        try { $listeners = @(Get-Listeners) }
+        catch { throw "Error de consulta de listeners: $($_.Exception.Message)" }
+        try { $hasPidFile = Test-Path -LiteralPath $pidFile -ErrorAction Stop }
+        catch { throw "Error de consulta de postmaster.pid: $($_.Exception.Message)" }
+        $reasons = @()
+        if ($hasPidFile) { $reasons += 'postmaster.pid presente; estado no resuelto' }
+        foreach ($item in $remaining) {
+            if ($item.State -eq 'Activo') { $reasons += "Proceso propio todavía activo: PID $($item.ProcessId)" }
+            else { $reasons += "Proceso propio con estado indeterminado: PID $($item.ProcessId); $($item.Detail)" }
+        }
+        if ($listeners.Count -ne 0) { $reasons += "Listener todavía presente en el puerto temporal $port" }
+        if ($reasons.Count -eq 0) { return }
+        if ($watch.Elapsed.TotalSeconds -ge $TimeoutSeconds) { throw ($reasons -join '; ') }
+        Start-Sleep -Milliseconds 200
+    } while ($true)
 }
 
 $bin = 'C:\Program Files\PostgreSQL\17\bin'
@@ -265,7 +458,15 @@ $dotnet = (Get-Command dotnet.exe -CommandType Application).Source
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $testProject = Join-Path $repositoryRoot 'backend\TFG.Tests\TFG.Tests.csproj'
 $testDatabase = 'tfg_rls_isolation_test'
-$expectedTests = 27
+# Cada campaña mantiene su selección y su recuento obligatorio.
+$expectedTests = if ($VerifyImportInitiatorMigration) { 1 } elseif ($VerifyCanonicalPersistence) { 4 } elseif ($VerifyAuditIntegrity -or $VerifyInvoiceIntegrity) { 1 } else { 29 }
+$testFilter = 'FullyQualifiedName~PostgresRlsIntegrationTests&' + $(
+    if ($VerifyImportInitiatorMigration) { 'Category=ImportInitiatorMigration' }
+    elseif ($VerifyCanonicalPersistence) { 'Category=CanonicalPersistence' }
+    elseif ($VerifyAuditIntegrity) { 'Category=AuditIntegrity' }
+    elseif ($VerifyInvoiceIntegrity) { 'Category=InvoiceIntegrity' }
+    else { 'Category!=ImportInitiatorMigration&Category!=CanonicalPersistence&Category!=AuditIntegrity&Category!=InvoiceIntegrity' }
+)
 foreach ($binary in @($initdb, $pgCtl, $postgres, $psql)) {
     Assert-LocalPath $binary
     if ((Get-Item -LiteralPath $binary).VersionInfo.FileMajorPart -ne 17) {
@@ -286,7 +487,10 @@ $created = $false
 $initializationAttempted = $false
 $startAttempted = $false
 $verifiedServer = $null
+$script:runProcessRegistry = [Collections.Generic.List[object]]::new()
 $cleanupFailed = $false
+$nativeProcessTimedOut = $false
+$testEvidencePreserved = $false
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $phase = 'Preparación'
 $password = New-TemporaryCredential
@@ -352,6 +556,8 @@ try {
 
     $phase = 'Verificación del proceso'
     $verifiedServer = Get-OwnedPostmaster
+    Register-RunProcess $verifiedServer
+    @(Get-RunProcesses) | Out-Null
     $sockets = @(Get-NetTCPConnection -State Listen |
         Where-Object { $_.LocalPort -eq $port -or $_.OwningProcess -eq $verifiedServer.ProcessId })
     if ($sockets.Count -ne 1 -or $sockets[0].LocalAddress -ne '127.0.0.1' -or
@@ -428,20 +634,22 @@ SELECT (
 
     $phase = 'Pruebas PostgreSQL/RLS'
     $testResult = Invoke-IsolatedProcess $phase $dotnet @(
-        'test', $testProject, '--no-restore', '--filter', 'FullyQualifiedName~PostgresRlsIntegrationTests',
+        'test', $testProject, '--no-restore', '--filter', $testFilter,
         '--results-directory', $runDirectory, '--logger', 'console;verbosity=minimal',
         '--logger', "trx;LogFileName=$resultName") -Environment @{
         TFG_RLS_TEST_CONNECTION = "Host=127.0.0.1;Port=$port;Database=$testDatabase;Username=tfg_runtime;Password=$runtimePassword;Pooling=true;Maximum Pool Size=1;Timeout=10"
         TFG_RLS_TEST_MIGRATOR_PASSWORD = $migratorPassword
         TFG_RLS_TEST_MODE = 'native'
         TFG_RLS_TEST_CLUSTER_NAME = $runId
-    } -ReturnResult
+    } -ReturnResult -TimeoutSeconds 1200
 
     $resultFile = Join-Path $runDirectory $resultName
     if (-not (Test-Path -LiteralPath $resultFile -PathType Leaf)) {
         throw "dotnet terminó con código $($testResult.ExitCode) sin generar un informe TRX. No se pueden acreditar los casos ejecutados."
     }
     $counts = Get-TestResult $resultFile
+    Save-TestEvidence $resultFile
+    $testEvidencePreserved = $true
     Write-Host "Ejecutadas: $($counts.executed). Satisfactorias: $($counts.passed). Fallidas: $($counts.failed). Omitidas: $($counts.notExecuted)."
     if ($testResult.ExitCode -ne 0 -or $counts.total -ne $expectedTests -or
         $counts.executed -ne $expectedTests -or $counts.passed -ne $expectedTests -or
@@ -451,43 +659,66 @@ SELECT (
 }
 catch {
     if ($startAttempted) {
+        $logDiagnosticPhase = 'IdentidadDirectorio'
         try {
             Assert-RunDirectory
+            $logDiagnosticPhase = 'ExistenciaRegistro'
             if (Test-Path -LiteralPath $logFile -PathType Leaf) {
+                $logDiagnosticPhase = 'ValidacionRuta'
                 Assert-LocalPath $logFile
-                (ConvertFrom-PostgresOutput ([IO.File]::ReadAllBytes($logFile))) -split '\r?\n' |
+                $logDiagnosticPhase = 'LecturaArchivo'
+                $logBytes = [IO.File]::ReadAllBytes($logFile)
+                $logDiagnosticPhase = 'Decodificacion'
+                $logText = ConvertFrom-PostgresOutput $logBytes
+                $logDiagnosticPhase = 'SaneamientoSalida'
+                $logText -split '\r?\n' |
                     Select-Object -Last 20 |
                     ForEach-Object { Write-Host "[$phase] PostgreSQL: $(Protect-Diagnostic $_)" }
             }
         }
-        catch { Write-Warning "[$phase] No se pudo leer el registro temporal de forma segura." }
+        catch {
+            # Solo se publican metadatos técnicos; el mensaje puede contener rutas u otros datos.
+            $logException = $_.Exception
+            $logCause = $logException.GetBaseException()
+            $logHResult = '0x{0:X8}' -f $logException.HResult
+            $logCauseHResult = '0x{0:X8}' -f $logCause.HResult
+            Write-Warning ("[{0}] No se pudo leer el registro temporal de forma segura. Fase={1}; Tipo={2}; HResult={3}; CausaTipo={4}; CausaHResult={5}." -f `
+                $phase, $logDiagnosticPhase, $logException.GetType().FullName, $logHResult, `
+                $logCause.GetType().FullName, $logCauseHResult)
+        }
     }
     throw "[$phase] $($_.Exception.Message)"
 }
 finally {
-    if ($created) {
+    if ($nativeProcessTimedOut) {
+        Write-Error "Se conserva ${runDirectory}: un proceso propio agotó el tiempo máximo y no se ha acreditado su salida." -ErrorAction Continue
+        $cleanupFailed = $true
+    }
+    elseif ($created) {
         $cleanupPhase = 'Detención'
         try {
-            Assert-RunDirectory
+            Assert-CleanupRunDirectory
             if ($startAttempted -and (Test-Path -LiteralPath $pidFile)) {
                 $server = Get-OwnedPostmaster
                 if ($verifiedServer -and ($server.ProcessId -ne $verifiedServer.ProcessId -or
                     $server.CreationDate -ne $verifiedServer.CreationDate)) {
                     throw 'La identidad del postmaster cambió después de su verificación.'
                 }
+                Register-RunProcess $server
+                @(Get-RunProcesses) | Out-Null
                 Invoke-IsolatedProcess $cleanupPhase $pgCtl @('stop', '-D', $dataDirectory, '-m', 'fast', '-w', '-t', '30')
-                Assert-PostmasterExited $server.ProcessId
             }
             elseif ($verifiedServer) {
-                Assert-PostmasterExited $verifiedServer.ProcessId
-                Write-Host '[Detención] El postmaster verificado ya había terminado.'
+                Write-Host '[Detención] No hay postmaster.pid; se comprobará la salida del proceso verificado.'
             }
 
             $cleanupPhase = 'Limpieza'
-            if ($initializationAttempted -and ((Test-Path -LiteralPath $pidFile) -or @(Get-RunProcesses).Count -ne 0)) {
-                throw 'Queda un PID registrado o un proceso PostgreSQL cuya identidad no se puede descartar.'
+            if ($phase -eq 'Pruebas PostgreSQL/RLS' -and -not $testEvidencePreserved -and
+                (Test-Path -LiteralPath (Join-Path $runDirectory $resultName))) {
+                throw 'No se pudo conservar la evidencia TRX; se conserva el directorio temporal.'
             }
-            Assert-RunDirectory
+            if ($initializationAttempted) { Wait-RunProcessesExited }
+            Assert-CleanupRunDirectory
             # Revisar cada directorio antes de recorrerlo para evitar seguir enlaces.
             $pending = [Collections.Generic.Stack[string]]::new()
             $pending.Push($runDirectory)
@@ -499,7 +730,8 @@ finally {
                     if ($item.PSIsContainer) { $pending.Push($item.FullName) }
                 }
             }
-            Assert-RunDirectory
+            if ($initializationAttempted) { Wait-RunProcessesExited -TimeoutSeconds 0 }
+            Assert-CleanupRunDirectory
             Remove-Item -LiteralPath $runDirectory -Recurse -Force
             Write-Host '[Limpieza] Directorio temporal eliminado.'
         }

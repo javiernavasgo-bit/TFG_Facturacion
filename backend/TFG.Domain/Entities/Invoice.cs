@@ -27,6 +27,8 @@ public sealed class Invoice
     public string? DocumentTypeSnapshot { get; set; }
     public long? Number { get; set; }
     public string? IdempotencyKey { get; set; }
+    public short? IntegrityVersion { get; set; }
+    public string? IntegrityHash { get; set; }
 
     public string IssuerBusinessName { get; set; } = null!;
     public string IssuerTaxId { get; set; } = null!;

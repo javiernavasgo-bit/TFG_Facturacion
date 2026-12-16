@@ -41,8 +41,8 @@ internal sealed class CustomerResolutionProbe(
         var savepointCreated = false;
         try
         {
-            // PostgreSQL aborts the transaction on a statement error. Run the probe
-            // only when its errors can be isolated by an established savepoint.
+            // PostgreSQL deja la transacción abortada si falla una sentencia. La sonda solo se ejecuta
+            // cuando sus errores pueden aislarse mediante un savepoint ya establecido.
             await transaction.CreateSavepointAsync(Savepoint, CancellationToken.None);
             savepointCreated = true;
 

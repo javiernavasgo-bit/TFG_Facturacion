@@ -10,4 +10,6 @@ public sealed class AuditEvent
     public Guid EntityId { get; set; }
     public DateTimeOffset OccurredAt { get; set; }
     public string DataJson { get; set; } = "{}";
+    public short? IntegrityVersion { get; set; }
+    public string? IntegrityHash { get; set; }
 }

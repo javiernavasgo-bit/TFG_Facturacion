@@ -6,6 +6,7 @@ namespace TFG.Infrastructure.Persistence.Configurations;
 
 public sealed class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
 {
+    internal const string IntegrityPairCheck = "(\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL) OR (\"IntegrityVersion\" IS NOT NULL AND \"IntegrityVersion\" = 1 AND \"IntegrityHash\" IS NOT NULL AND \"IntegrityHash\" ~ '^[0-9a-f]{64}$')";
     public void Configure(EntityTypeBuilder<Invoice> b)
     {
         b.ToTable("Invoice", t =>
@@ -14,12 +15,17 @@ public sealed class InvoiceConfiguration : IEntityTypeConfiguration<Invoice>
                 "(\"DocumentType\" = 0 AND \"RelatedInvoiceId\" IS NULL) OR (\"DocumentType\" = 1 AND \"RelatedInvoiceId\" IS NOT NULL)");
             t.HasCheckConstraint("CK_Invoice_IssuedTypeSnapshot",
                 "(\"Status\" = 0 AND \"DocumentTypeSnapshot\" IS NULL) OR (\"Status\" = 1 AND \"DocumentTypeSnapshot\" = CASE \"DocumentType\" WHEN 0 THEN 'Ordinary' WHEN 1 THEN 'Rectifying' END)");
+            t.HasCheckConstraint("CK_Invoice_Integrity", IntegrityPairCheck);
+            t.HasCheckConstraint("CK_Invoice_DraftWithoutIntegrity",
+                "\"Status\" <> 0 OR (\"IntegrityVersion\" IS NULL AND \"IntegrityHash\" IS NULL)");
         });
         b.HasKey(x => x.Id); b.Property(x => x.Id).ValueGeneratedNever();
         b.HasAlternateKey(x => new { x.Id, x.OrganizationId });
         b.Property(x => x.Status).HasConversion<int>().IsRequired();
         b.Property(x => x.DocumentType).HasConversion<int>().IsRequired();
         b.Property(x => x.InvoiceDate).IsRequired();
+        b.Property(x => x.IntegrityVersion).HasColumnType("smallint");
+        b.Property(x => x.IntegrityHash).HasColumnType("varchar(64)").HasMaxLength(64);
         foreach (var p in new[] { nameof(Invoice.GrossAmount), nameof(Invoice.LineDiscountAmount), nameof(Invoice.NetBeforeGlobalDiscount), nameof(Invoice.GlobalDiscountAmount), nameof(Invoice.TaxableBase), nameof(Invoice.VatAmount), nameof(Invoice.WithholdingAmount), nameof(Invoice.TotalAmount), nameof(Invoice.AmountPayable) }) b.Property<decimal>(p).HasColumnType("numeric");
         b.Property(x => x.RequestedGlobalDiscountAmount).HasColumnType("numeric");
         b.Property(x => x.SeriesCodeSnapshot).HasMaxLength(40);
@@ -99,9 +105,16 @@ public sealed class AuditEventConfiguration : IEntityTypeConfiguration<AuditEven
 {
     public void Configure(EntityTypeBuilder<AuditEvent> b)
     {
-        b.ToTable("AuditEvent"); b.HasKey(x => x.Id); b.Property(x => x.Id).ValueGeneratedNever();
+        b.ToTable("AuditEvent", t => t.HasCheckConstraint("CK_AuditEvent_Integrity", """
+            ("IntegrityVersion" IS NULL AND "IntegrityHash" IS NULL)
+            OR ("IntegrityVersion" IS NOT NULL AND "IntegrityVersion" = 1
+                AND "IntegrityHash" IS NOT NULL AND "IntegrityHash" ~ '^[0-9a-f]{64}$')
+            """));
+        b.HasKey(x => x.Id); b.Property(x => x.Id).ValueGeneratedNever();
         b.Property(x => x.EventType).HasMaxLength(80).IsRequired();
         b.Property(x => x.DataJson).HasColumnType("jsonb").IsRequired();
+        b.Property(x => x.IntegrityVersion).HasColumnType("smallint").IsRequired(false);
+        b.Property(x => x.IntegrityHash).HasColumnType("varchar(64)").HasMaxLength(64).IsRequired(false);
         b.HasIndex(x => new { x.OrganizationId, x.OccurredAt });
         b.HasOne(x => x.Organization).WithMany().HasForeignKey(x => x.OrganizationId).OnDelete(DeleteBehavior.Restrict);
     }
@@ -111,8 +124,14 @@ public sealed class InvoiceRelationConfiguration : IEntityTypeConfiguration<Invo
 {
     public void Configure(EntityTypeBuilder<InvoiceRelation> b)
     {
-        b.ToTable("InvoiceRelation", t => t.HasCheckConstraint("CK_InvoiceRelation_TypeAndTarget",
-            "(\"RelationType\" = 0 AND \"CorrectiveInvoiceId\" IS NULL) OR (\"RelationType\" = 1 AND \"CorrectiveInvoiceId\" IS NOT NULL)"));
+        b.ToTable("InvoiceRelation", t =>
+        {
+            t.HasCheckConstraint("CK_InvoiceRelation_TypeAndTarget",
+                "(\"RelationType\" = 0 AND \"CorrectiveInvoiceId\" IS NULL) OR (\"RelationType\" = 1 AND \"CorrectiveInvoiceId\" IS NOT NULL)");
+            t.HasCheckConstraint("CK_InvoiceRelation_Integrity", InvoiceConfiguration.IntegrityPairCheck);
+        });
+        b.Property(x => x.IntegrityVersion).HasColumnType("smallint");
+        b.Property(x => x.IntegrityHash).HasColumnType("varchar(64)").HasMaxLength(64);
         b.HasKey(x => x.Id); b.Property(x => x.Id).ValueGeneratedNever();
         b.Property(x => x.RelationType).HasConversion<int>().IsRequired();
         b.Property(x => x.IdempotencyKey).HasMaxLength(100).IsRequired();

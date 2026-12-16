@@ -17,6 +17,8 @@ public class OrganizationMembershipConfiguration
         });
 
         builder.HasKey(x => x.Id);
+        builder.HasAlternateKey(x => new { x.Id, x.OrganizationId, x.UserId })
+            .HasName("AK_OrganizationMembership_Initiator");
 
         builder.Property(x => x.Id)
             .ValueGeneratedNever();

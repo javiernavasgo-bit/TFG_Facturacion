@@ -1,5 +1,9 @@
 # Modelo de dominio de facturación: estado actual y diseño histórico
 
+## Actualización de la versión integrada (2026-12-16)
+
+El modelo incluye `ImportBatch.InitiatedByUserId`, integridad de auditoría y sellos de facturas emitidas y relaciones (migraciones 15–17). Los registros históricos permanecen sin backfill. PostgreSQL exige presencia y formato de los sellos nuevos; la correspondencia SHA-256 requiere recomputación en la aplicación o las pruebas. No se implementan firma electrónica, encadenamiento ni un verificador público. Los resultados fechados que siguen son evidencias históricas, no pruebas de esta integración.
+
 **Estado a 2026-11-21:** el resumen siguiente describe el código actual. El resto del documento conserva el diseño inicial y las evidencias de sus fechas como material histórico. Sus expresiones «futuro», «pendiente» o «vigente» no reabren decisiones ya cerradas ni describen por sí solas el estado actual. Este documento no autoriza cambios adicionales de código, migraciones ni objetos PostgreSQL.
 
 **Fuente funcional vigente:** especificación técnica funcional v2.6. El criterio histórico D15 se conserva en los aspectos que siguen vigentes. En importación, el Anexo A.3 de v2.6 admite descuentos por línea y excluye los descuentos globales. Las [decisiones técnicas](DECISIONES_TECNICAS.md) recogen las concreciones aprobadas. El [inventario funcional](INVENTARIO_CUMPLIMIENTO_RF.md) describe el estado y las siete fases de desarrollo.

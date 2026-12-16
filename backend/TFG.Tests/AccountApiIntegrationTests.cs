@@ -691,8 +691,8 @@ public sealed class AccountApiIntegrationTests
         Assert.Equal(userId, profile.Id);
         Assert.Equal("member@example.test", profile.UserName);
 
-        // Antiforgery tokens are bound to the current identity, so obtain a
-        // fresh token after sign-in before sending the state-changing logout.
+        // Los tokens antiforgery están vinculados a la identidad actual; por eso se obtiene uno
+        // nuevo después de iniciar sesión y antes de enviar la petición de cierre de sesión que modifica el estado.
         using var tokenRequest = new HttpRequestMessage(
             HttpMethod.Get,
             "/api/account/antiforgery");

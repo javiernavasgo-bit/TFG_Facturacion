@@ -165,4 +165,10 @@ foreach ($required in @('CookieContainer','AllowAutoRedirect = false','UseProxy 
         'GenerateConsoleCtrlEvent','AllocConsole')) {
     if (-not $client.Contains($required)) { throw "Falta el mecanismo $required del cliente." }
 }
+# El inventario actual y el prefijo tras retirar la última entrada deben evolucionar juntos.
+if (-not $lossFunction.Contains('$historyBefore.Count -ne $expected.Count -or $expected.Count -ne 17') -or
+    -not $lossFunction.Contains('$historyBefore[0..($historyBefore.Count - 2)]') -or
+    -not $source.Contains('pendientes=17\.')) {
+    throw 'La prueba de interrupción no conserva el inventario actual y su prefijo.'
+}
 "SUPERADO | Parser, $checks casos en memoria (incluidos $($tlsCases.Count) casos TLS) y comprobaciones estáticas. No se inició ningún proceso externo."

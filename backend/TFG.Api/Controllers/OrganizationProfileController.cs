@@ -37,7 +37,7 @@ public sealed class OrganizationProfileController(
             if (db.Database.CurrentTransaction is null)
                 throw new InvalidOperationException("La actualización requiere la transacción RLS de la petición.");
 
-            // Compare against the latest values after taking the same row lock used by emission.
+            // Se compara con los valores más recientes tras adquirir el mismo bloqueo de fila que utiliza la emisión.
             var rows = await db.Organizations
                 .FromSqlInterpolated($"""SELECT * FROM public."Organization" WHERE "Id" = {org} FOR UPDATE""")
                 .ToListAsync(ct);

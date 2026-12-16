@@ -1,5 +1,74 @@
 # Matriz de trazabilidad inicial
 
+## Lectura de las evidencias históricas (integración 2026-12-16)
+
+Los apartados fechados describen el estado de aquella revisión, no el estado actual de una base de datos. La publicación integrada contiene 17 migraciones y las pruebas de historial, canonicalización, auditoría, facturas e importación concurrente. Los resultados del desarrollo y de la instalación pública anterior no se atribuyen automáticamente a esta integración. Las nuevas comprobaciones y sus límites se indican en el README. No se consulta ni actualiza la base habitual durante esta integración.
+
+## Registro histórico del desarrollo posterior
+
+## RF09-3A — sellado empresarial (2026-11-24)
+
+- **RF-04/RF-05/RF-09; RNF-03/RNF-04:** `InvoiceIntegritySealer`, integración en `InvoicesController` y migración `20261124125202_AddInvoiceIntegrity`. Históricos sin backfill, borradores sin sello, relaciones y documentos consolidados protegidos por las reglas de inmutabilidad existentes.
+- **Evidencia ejecutada:** compilación sin errores ni advertencias y 359/359 pruebas sin PostgreSQL, sin fallos ni omisiones; 11 casos nuevos del auxiliar. TRX local: `artifacts/diagnostics/rf09-3a/rf09-3a-unit.trx`.
+- **Pruebas incorporadas, aún no ejecutadas:** transición 16→17 con históricos, obligatoriedad, formato, inmutabilidad y RLS en `PostgresRlsIntegrationTests.InvoiceIntegrity.cs`; ampliaciones de emisión, rectificación, anulación, rollback, idempotencia y recomputación desde otro contexto en la suite existente; adaptación de PG-CAN-04 sin modificar el contrato. Campaña independiente `-VerifyInvoiceIntegrity` con 1 caso agrupado, manteniendo las campañas previas.
+- **Límite:** CIM deniega identificar procesos en este entorno. No se ejecutan PostgreSQL ni migraciones aquí y no se declara RF09-3A completada. Quedan pendientes las campañas aisladas y su limpieza acreditada; no hay autorización de despliegue a la base habitual ni de RF09-3B.
+
+## RF09-2C — revisión integral y cierre técnico (2026-11-24)
+
+- **Veredicto:** RF09-2 lista con condiciones pendientes para el despliegue: destino/historial comprobados en una futura intervención autorizada, copia verificada con el procedimiento existente y parada/arranque coordinados. No es una autorización para aplicar la migración.
+- **Evidencia nueva:** compilación sin errores/advertencias y 348/348 pruebas sin PostgreSQL (0 fallidas, 0 omitidas), incluidas 32 de sellado, 57 de RF09-1, 4 de deduplicación y 59 unitarias del migrador. Informe: `artifacts/diagnostics/rf09-2c/general.trx`.
+- **Evidencia reutilizada:** las cuatro campañas TRX de RF09-2B (34 casos PostgreSQL distintos), sus 18 escenarios, las 18 comparaciones PG-CAN y las tres etapas del migrador descritas abajo. No se suman de nuevo los subgrupos ni se repite PostgreSQL sin una causa concreta.
+- **Corrección menor:** README distingue el preflight independiente de instalación inicial del preflight interno de `migrate-development`. Este último admite historial conocido y aplica pendientes; no es un modo público de comprobación sin escritura. No cambia código, permisos ni políticas.
+- **Límites:** la evidencia se refiere al entorno aislado, al contrato reducido del evento y a las rutas probadas. No equivale a sellado de facturas ni firma, no evita modificaciones privilegiadas y no acredita el estado actual de la base habitual. `Down` de la 16 no fue ejecutado y perdería las huellas. El resumen de revisión, los hashes de los componentes y el procedimiento futuro están en `artifacts/diagnostics/rf09-2c/review-summary.json`.
+
+## RF-09 — sellado de auditoría y migración 16 (2026-11-24)
+
+| Criterio | Implementación | Evidencia ejecutada | Pendiente |
+|---|---|---|---|
+| Sellado central de eventos nuevos | `AuditIntegritySaveChangesInterceptor`, `ApplicationDbContext.OnConfiguring`; contrato RF09-1 sin cambios | RF09-2A: 32/32; suite sin PostgreSQL: 348/348, incluidos 57 RF09-1 y 4 de deduplicación. PG-CAN: 4/4 y 18 coincidencias de bytes/SHA-256 | Alcance de los vectores ensayados, sin firma ni garantía jurídica |
+| Históricos y exigencia de evidencia nueva | Migración `20261124083217_AddAuditEventIntegrity`, CHECK y trigger invocador BEFORE INSERT; append-only previo intacto | Auditoría 1/1: PG-RF09-01 a 15, históricos nulos, rechazos 23514, append-only 42501, ambos rollback y conexión reutilizada. Las 50 políticas conservan exactamente sus definiciones. Preflight: lectura, aplicación de 16 y repetición idempotente | No aplicado a la base habitual; `Down` no ejecutado |
+| Productores, concurrencia e idempotencia | Aserciones de huella añadidas a los casos RLS existentes; conserva su selección de 28 casos | RLS 28/28: PG-RF09-16/17, siete tipos de evento con hash correcto y concurrencia/idempotencia sin duplicados adicionales | No acredita protección frente a modificaciones privilegiadas |
+| Transición histórica acotada | Destino 15 explícito e inventario de las primeras 15 migraciones | Histórica 1/1: PG-RF09-18 termina en 15, conserva filas y rechaza referencias incompatibles | No sustituye la prueba independiente 15→16 |
+
+Informes locales de RF09-2B (sin fallos ni omisiones):
+
+- Suite sin PostgreSQL: `artifacts/diagnostics/rf09-2b/general.trx` (348/348).
+- Auditoría: `artifacts/diagnostics/tfg-rls-native-ad3923ed627c4f35aa83209096957d7e/rls-results.trx` (1/1).
+- RLS: `artifacts/diagnostics/tfg-rls-native-2b74082f4267478fbf60381478e237cf/rls-results.trx` (28/28).
+- PG-CAN: `artifacts/diagnostics/tfg-rls-native-158ef28313fb40d7b3c5fd2b360667b2/rls-results.trx` (4/4).
+- Histórica: `artifacts/diagnostics/tfg-rls-native-868aa9eb88474835be5b636779255be6/rls-results.trx` (1/1).
+- Migrador: `artifacts/diagnostics/rf09-2b/preflight-evidence.txt` (tres etapas satisfactorias, sin TRX).
+- Resumen, matriz de los 18 escenarios y comprobación final de limpieza: `artifacts/diagnostics/rf09-2b/validation-summary.json`.
+
+Cada campaña PostgreSQL usó un clúster nuevo; la primera ejecución de auditoría se repitió después de añadir la comparación exacta de las 50 políticas, conservando ambos informes. El total final es de 34 casos PostgreSQL distintos, no 18 pruebas adicionales por los escenarios ni 35 al sumar la repetición. No hubo conexiones a la base habitual ni cambios en las copias de seguridad o el worktree público. RF09-2C y la aplicación a la base habitual quedan fuera de esta evidencia.
+
+## Historial compartido e integridad del iniciador — 2026-11-23
+
+**Incidencia A2: cerrada y validada.** El enlace del historial con la membresía iniciadora quedaba filtrado por RLS-02 y ocultaba elementos y detalles a otro miembro de la misma empresa. IMP-HIST-01 sustituye esa dependencia de lectura por el vínculo a Identity desde `InitiatedByUserId`, protegido mediante la FK compuesta. La comprobación visual del frontend sigue pendiente como complemento y no reabre la incidencia.
+
+| Criterio | Implementación | Evidencia ejecutada | Límite |
+|---|---|---|---|
+| RF-10 / F-08: otro miembro de la empresa consulta listado y detalle sin permiso para importar | `ImportHistoryController` consulta Identity desde `ImportBatch.InitiatedByUserId`, sin leer membresías ajenas | La regresión `ImportHistoryIsSharedWithinOrganizationWithoutImportPermissionAndIsTenantIsolated` pasa: A2 obtiene HTTP 200, `TotalCount=1`, `Items=1`, lote e iniciador correctos; también tras desactivar al iniciador | No sustituye la validación visual ni cierra todo RF-10 |
+| RF-02 / RNF-02: aislamiento y mínimo privilegio | Contexto organizativo y RLS-02 existentes, sin cambios de políticas ni concesiones | A2 recibe 403 al importar, ve una membresía propia y ninguna de A1/B1; B1 recibe 404 para el lote ajeno | Alcance de los escenarios probados con runtime real, no garantía frente a credenciales comprometidas |
+| RF-07 / RNF-03: procedencia coherente | FK compuesta de lote a membresía/organización/usuario; identidad obtenida del contexto autenticado | Tres combinaciones incompatibles rechazadas por FK usando `tfg_runtime`; prueba HTTP rechaza `InitiatedByUserId` enviado por el cliente | No hay identificadores nuevos en los DTO ni cambios React |
+| Conservación y migración de históricos | `20261123083747_AddImportBatchInitiatedByUserId` | Ensayo independiente 1/1: migraciones 14→15, dos lotes y dos resultados conservados, referencias completadas; dato inconsistente provoca rollback de columna e historial (23514), sin pérdida de filas; referencias incompatibles rechazadas (23503) | `Down` revisado estáticamente, no ejecutado; la aplicación a la base habitual se documenta por separado |
+
+Los TRX existentes se han leído para verificar sus contadores y los resultados de las dos regresiones relevantes. La revisión de cierre reúne **98/98 pruebas**, sin fallos ni omisiones:
+
+| Bloque | Resultado | Informe local |
+|---|---|---|
+| Importaciones e historial sin PostgreSQL: API con EF InMemory, validación, lectores, consultas por empresa y contadores | 69/69 | `artifacts/diagnostics/import-history-review-20261123-112224/imports-memory.trx` |
+| Suite PostgreSQL/RLS, incluida `ImportHistoryIsSharedWithinOrganizationWithoutImportPermissionAndIsTenantIsolated` | 28/28 | `artifacts/diagnostics/tfg-rls-native-434f667ded694cb9ad33e5985aa44c40/rls-results.trx` |
+| Migración histórica y FK: `ImportInitiatorMigrationPreservesHistoryAndRejectsInconsistentReferences` | 1/1 | `artifacts/diagnostics/tfg-rls-native-ff9fde6ca4a7468d8fd711829c280e70/rls-results.trx` |
+| **Total de la revisión de cierre** | **98/98** | **0 fallos y 0 omisiones** |
+
+- **Alcance:** las 69 pruebas sin PostgreSQL no acreditan por sí solas RLS ni restricciones relacionales. Las otras 29 usaron `tfg_runtime` para las comprobaciones funcionales y de rechazo de referencias, con preparación y migraciones mediante el rol migrador en dos clústeres nuevos e independientes. No se ejecutaron sobre `tfg_facturacion`.
+- **Limpieza:** ambos lanzadores acreditaron detención y eliminación; la consulta posterior no encontró procesos, listeners ni directorios propios restantes. PostgreSQL habitual mantuvo su servicio y listeners. Persisten advertencias no bloqueantes de captura parcial de `pg_ctl`.
+- **Migrador:** `Test-MigratorPreflightInNativePostgres.ps1 -ApplyMigrations` superó tres escenarios en otro clúster temporal: preflight sin migraciones, primera aplicación de las 15 y repetición con 0 pendientes; salida 0 y limpieza acreditada. Evidencia: `artifacts/diagnostics/migrator-preflight-15-20261123-100101-6c2208bb174f45c88797e6818cfed118/execution.txt`. No forma parte del recuento de 98 pruebas.
+- **Validación inicial conservada:** compilación completa con 0 errores y 0 advertencias y 259/259 pruebas sin PostgreSQL (`artifacts/diagnostics/import-initiator-unit-verified/unit-results.trx`). Ese bloque anterior no se suma a las 98 pruebas de esta revisión. Las cifras de 14 migraciones en las verificaciones anteriores describen sus versiones históricas.
+- **Base habitual, comprobación separada:** el responsable del proyecto confirmó la aplicación de `20261123083747_AddImportBatchInitiatedByUserId` a `tfg_facturacion`: 15 migraciones registradas, columna `ImportBatch.InitiatedByUserId` de tipo `uuid` y obligatoria, FK `FK_ImportBatch_Initiator` y restricción única `AK_OrganizationMembership_Initiator` creadas y válidas, y conservación de las 50 políticas RLS en 20 tablas con definiciones iguales antes y después. Esta confirmación procede de las comprobaciones comunicadas por el responsable, no de los TRX; no se ha conectado a la base habitual al actualizar esta documentación.
+- **Comprobaciones complementarias:** validación visual del historial y ensayo de `Down` pendientes. La revisión identificó como ampliaciones posibles los intentos de `UPDATE` incompatible, el borrado restringido de la membresía y el historial tras desactivar la membresía iniciadora; no son pruebas ejecutadas ni condiciones para reabrir A2. Permanecen los demás límites de RF-07/RF-10.
+
 Esta matriz enlaza requisitos de v2.6 con componentes y evidencias disponibles. Que una prueba figure en el código indica qué comprueba, mientras que el resultado de una ejecución se registra por separado. La presencia de una prueba unitaria de una regla aislada no demuestra que la autorización completa del requisito esté implementada.
 
 ## Verificaciones recientes en PostgreSQL 17 temporal

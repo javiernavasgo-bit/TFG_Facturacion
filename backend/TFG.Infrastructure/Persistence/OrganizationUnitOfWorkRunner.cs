@@ -13,10 +13,13 @@ public interface IOrganizationUnitOfWorkRunner
 }
 
 /// <summary>
-/// Runs one independently committed organization operation in a fresh DI scope,
-/// DbContext and PostgreSQL transaction. The calling HTTP request must still
-/// pass OrganizationRequestContextMiddleware; each new transaction revalidates
-/// membership and re-establishes transaction-local RLS settings.
+/// Ejecuta una operación de una organización en un ámbito independiente de
+/// inyección de dependencias, con su propio DbContext y una transacción de
+/// PostgreSQL que se confirma de forma independiente.
+/// La petición HTTP debe haber pasado previamente por
+/// OrganizationRequestContextMiddleware. Cada nueva transacción vuelve a
+/// comprobar la pertenencia del usuario a la organización y establece
+/// nuevamente la configuración de RLS, limitada a esa transacción.
 /// </summary>
 public sealed class OrganizationUnitOfWorkRunner : IOrganizationUnitOfWorkRunner
 {

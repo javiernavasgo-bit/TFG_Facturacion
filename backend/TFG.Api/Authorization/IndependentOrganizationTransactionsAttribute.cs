@@ -1,9 +1,10 @@
 namespace TFG.Api.Authorization;
 
 /// <summary>
-/// Marks an authenticated endpoint whose writes are performed through
-/// IOrganizationUnitOfWorkRunner, rather than one request-wide transaction.
-/// OrganizationRequestContextMiddleware still authenticates and authorizes it.
+/// Identifica los endpoints autenticados cuyas operaciones de escritura se ejecutan
+/// mediante IOrganizationUnitOfWorkRunner, en lugar de utilizar una única transacción
+/// para toda la petición. OrganizationRequestContextMiddleware sigue encargándose
+/// de la autenticación y autorización.
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
 public sealed class IndependentOrganizationTransactionsAttribute : Attribute

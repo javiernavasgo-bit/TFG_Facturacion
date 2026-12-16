@@ -33,9 +33,12 @@ public sealed record CanonicalInvoiceLine(
 public sealed record InvoiceFingerprint(short CanonicalizationVersion, string Sha256);
 
 /// <summary>
-/// Canonical import fingerprint v1. Codes use the same Trim + ToUpperInvariant
-/// semantics as existing Customer, Product and billing-rule services. It does
-/// not apply Unicode normalization or invent case-insensitive lookup behavior.
+/// Versión 1 de la representación canónica utilizada para calcular la huella
+/// digital de las facturas importadas. Los códigos se procesan mediante
+/// Trim() y ToUpperInvariant(), siguiendo el mismo criterio que los servicios
+/// de clientes, productos y reglas de facturación.
+/// No se aplica normalización Unicode ni se introduce un comportamiento
+/// de búsqueda que ignore las diferencias entre mayúsculas y minúsculas.
 /// </summary>
 public static class InvoiceCanonicalizer
 {

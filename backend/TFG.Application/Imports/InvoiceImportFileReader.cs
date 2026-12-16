@@ -35,7 +35,10 @@ public sealed class ImportStructuralException(string code, string message) : Exc
     public string Code { get; } = code;
 }
 
-/// <summary>Reads the v2.6 Annex A table structure. It does not group invoice operations.</summary>
+/// <summary>
+/// Lee la estructura de tablas del anexo A, versión 2.6.
+/// No realiza la agrupación de las operaciones de facturación.
+/// </summary>
 public static class InvoiceImportFileReader
 {
     public const long MaximumFileBytes = 10L * 1024 * 1024;
@@ -86,7 +89,10 @@ public static class InvoiceImportFileReader
     }
 }
 
-/// <summary>Strict UTF-8 CSV reader using the semicolon delimiter and RFC-style quoted fields.</summary>
+/// <summary>
+/// Lee archivos CSV con codificación UTF-8 estricta, utilizando el punto y coma
+/// como separador y admitiendo campos entrecomillados según las convenciones RFC.
+/// </summary>
 public static class CsvInvoiceImportReader
 {
     public static async Task<ImportTable> ReadAsync(Stream source, CancellationToken cancellationToken = default)
@@ -200,8 +206,9 @@ public static class CsvInvoiceImportReader
 }
 
 /// <summary>
-/// Minimal, read-only XLSX table reader built on the .NET ZIP/XML APIs. Only cached cell values
-/// are read; formulas are not evaluated and workbook content is never written to disk.
+/// Lector básico de tablas XLSX en modo de solo lectura, basado en las API
+/// ZIP/XML de .NET. Únicamente recupera los valores almacenados en las celdas;
+/// no evalúa fórmulas ni escribe el contenido del libro en disco.
 /// </summary>
 public static class XlsxInvoiceImportReader
 {

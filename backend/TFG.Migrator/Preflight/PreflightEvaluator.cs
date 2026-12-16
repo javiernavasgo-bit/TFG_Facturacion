@@ -17,7 +17,10 @@ public static class PreflightEvaluator
         "20261105200545_AddInvoiceImportPersistence",
         "20261107175927_AddImportResultFailures",
         "20261108121921_AddImportResultErrorDetails",
-        "20261111094651_AddCustomerActivation"
+        "20261111094651_AddCustomerActivation",
+        "20261123083747_AddImportBatchInitiatedByUserId",
+        "20261124083217_AddAuditEventIntegrity",
+        "20261124125202_AddInvoiceIntegrity"
     ];
 
     public static IReadOnlyList<string> ExpectedMigrationIds { get; } =

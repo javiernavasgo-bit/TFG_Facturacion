@@ -20,4 +20,6 @@ public sealed class InvoiceRelation
     public string IdempotencyKey { get; set; } = null!;
     public DateTimeOffset CreatedAt { get; set; }
     public Guid CreatedByUserId { get; set; }
+    public short? IntegrityVersion { get; set; }
+    public string? IntegrityHash { get; set; }
 }

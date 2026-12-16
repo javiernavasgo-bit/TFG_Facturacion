@@ -68,8 +68,8 @@ public static class SubscriptionQuota
         return subscription;
     }
 
-    // Stable per tenant and request, including replays after month-end. The existing
-    // AuditEvent primary key is the database backstop for a duplicate insertion.
+    // Es estable por organización y petición, incluso si esta se repite después del cambio de mes.
+    // La clave primaria existente de AuditEvent impide insertar un duplicado en la base de datos.
     public static Guid ExtensionId(Guid organizationId, Guid requestId)
     {
         var key = $"FacturaFlow/{ExtensionEvent}/{organizationId:D}/{requestId:D}";

@@ -26,8 +26,9 @@ public sealed class ImportBatchConfiguration : IEntityTypeConfiguration<ImportBa
         b.HasIndex(x => new { x.OrganizationId, x.ReceivedAt })
             .IsDescending(false, true).HasDatabaseName("IX_ImportBatch_Organization_ReceivedAt");
         b.HasOne<OrganizationMembership>().WithMany()
-            .HasForeignKey(x => new { x.InitiatedByMembershipId, x.OrganizationId })
-            .HasPrincipalKey(x => new { x.Id, x.OrganizationId }).OnDelete(DeleteBehavior.Restrict);
+            .HasForeignKey(x => new { x.InitiatedByMembershipId, x.OrganizationId, x.InitiatedByUserId })
+            .HasPrincipalKey(x => new { x.Id, x.OrganizationId, x.UserId })
+            .OnDelete(DeleteBehavior.Restrict).HasConstraintName("FK_ImportBatch_Initiator");
         b.HasOne<Organization>().WithMany().HasForeignKey(x => x.OrganizationId)
             .OnDelete(DeleteBehavior.Restrict);
     }

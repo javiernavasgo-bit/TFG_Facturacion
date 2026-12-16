@@ -557,7 +557,7 @@ function Invoke-SessionLossVerification {
     try {
         Assert-Postmaster
         $historyBefore = @(Invoke-Sql tfg_facturacion 'SELECT "MigrationId" || chr(124) || "ProductVersion" FROM public."__EFMigrationsHistory" ORDER BY 1;')
-        if ($historyBefore.Count -ne 14) { throw 'El historial previo no contiene 14 entradas.' }
+        if ($historyBefore.Count -ne $expected.Count -or $expected.Count -ne 17) { throw 'El historial previo no contiene las 17 entradas esperadas.' }
         $entry = $historyBefore[-1].Split('|')
         if ($entry.Count -ne 2 -or $entry[0] -cne $expected[-1] -or $entry[1] -notmatch '^\d+\.\d+\.\d+$') {
             throw 'La última entrada no coincide con la migración esperada.'
@@ -645,7 +645,7 @@ SELECT current_setting('tfg.installation_interrupted_pid');
         Assert-NoDdlAfterInterruption $window "TFG-SESSION-INTERRUPTED $victim"
         if ((Get-SchemaEvidence) -cne $schemaBefore) { throw 'El esquema afectado cambió durante la interrupción.' }
         $remaining = @(Invoke-Sql tfg_facturacion 'SELECT "MigrationId" || chr(124) || "ProductVersion" FROM public."__EFMigrationsHistory" ORDER BY 1;')
-        if (($remaining -join '|') -cne ($historyBefore[0..12] -join '|')) { throw 'El historial no coincide con el prefijo original.' }
+        if (($remaining -join '|') -cne ($historyBefore[0..($historyBefore.Count - 2)] -join '|')) { throw 'El historial no coincide con el prefijo original.' }
         $null = Invoke-Sql tfg_facturacion "INSERT INTO public.""__EFMigrationsHistory"" VALUES ('$lastMigration','$productVersion');"
         $restored = @(Invoke-Sql tfg_facturacion 'SELECT "MigrationId" || chr(124) || "ProductVersion" FROM public."__EFMigrationsHistory" ORDER BY 1;')
         if (($restored -join '|') -cne ($historyBefore -join '|') -or (Get-SchemaEvidence) -cne $schemaBefore) {
@@ -1108,8 +1108,8 @@ SELECT (
     $expected = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $source 'backend\TFG.Migrator\Preflight\PreflightEvaluator.cs')),
         '"(\d{14}_[A-Za-z0-9]+)"') | ForEach-Object { $_.Groups[1].Value })
     $history = @(Invoke-Sql tfg_facturacion 'SELECT "MigrationId" FROM public."__EFMigrationsHistory" ORDER BY 1;')
-    if ($applied.Code -ne 0 -or $applied.Out -notmatch 'pendientes=14\.' -or $expected.Count -ne 14 -or
-        ($history -join '|') -cne ($expected -join '|')) { throw 'Las 14 migraciones no coinciden con el historial.' }
+    if ($applied.Code -ne 0 -or $applied.Out -notmatch 'pendientes=17\.' -or $expected.Count -ne 17 -or
+        ($history -join '|') -cne ($expected -join '|')) { throw 'Las 17 migraciones no coinciden con el historial.' }
     Record $phase 'SUPERADO' "Sesión SQL $backendId. Historial: $($history -join ', ')."
 
     $phase = 'Segunda ejecución'
@@ -1519,7 +1519,7 @@ finally {
         elseif ($ProvisioningOnly) { $lines += 'ALCANCE | Cluster nuevo, SQL 01 adaptado y controles de aprovisionamiento; sin compilacion, migraciones, SQL 02 ni API.' }
         else {
             $lines += 'LIMITACIÓN | TLS-01 comprueba solo el contenedor identificado de esta ejecucion; no elimina claves nativas ni audita todo el perfil criptografico. CAPI puede resultar no concluyente.'
-            $lines += 'ALCANCE | Prueba HTTP de instalación. Las 27 pruebas de aislamiento RLS se ejecutan por separado.'
+            $lines += 'ALCANCE | Prueba HTTP de instalación. Las 29 pruebas de aislamiento RLS se ejecutan por separado.'
         }
         [IO.File]::WriteAllLines($report, $lines, [Text.UTF8Encoding]::new($false))
         Write-Host "Informe: $report"

@@ -47,7 +47,7 @@ function Invoke-PostgresPhase([string] $Phase, [string] $Executable, [string[]] 
     Write-Host "[$Phase] $name"
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $Executable
-    # These fixed arguments contain neither embedded quotes nor trailing backslashes.
+    # Estos argumentos fijos no contienen comillas internas ni barras inversas al final.
     $start.Arguments = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
     $start.WorkingDirectory = $runDirectory
     $start.UseShellExecute = $false
@@ -80,7 +80,7 @@ function Invoke-PostgresPhase([string] $Phase, [string] $Executable, [string[]] 
                 }
             }
             if (-not $drain -and $process.WaitForExit(20)) {
-                # A descendant can keep a redirected pipe open after pg_ctl exits.
+                # Un proceso descendiente puede mantener abierta una tubería redirigida después de que termine pg_ctl.
                 $drain = [Diagnostics.Stopwatch]::StartNew()
             }
             elseif ($drain) { Start-Sleep -Milliseconds 10 }
@@ -130,7 +130,7 @@ function Assert-RunDirectory {
 }
 
 function Get-Listeners {
-    # Enumerate first so an empty port is distinct from a failed CIM query.
+    # Se enumera primero para distinguir un puerto libre de una consulta CIM fallida.
     Get-NetTCPConnection -State Listen -ErrorAction Stop |
         Where-Object { $_.LocalPort -eq $port }
 }
@@ -362,7 +362,7 @@ $cleanupFailed = $false
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
 $phase = 'Preparación'
 
-# Check the inspection provider before starting any process that might need cleanup.
+# Se comprueba el proveedor de inspección antes de iniciar procesos que puedan requerir limpieza.
 $currentProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $PID"
 if (-not $currentProcess -or -not $currentProcess.ExecutablePath -or
     -not $currentProcess.CommandLine -or $currentProcess.CreationDate -isnot [datetime]) {
@@ -493,7 +493,7 @@ finally {
             Write-Host '[Limpieza] Directorio temporal eliminado.'
         }
         catch {
-            # Report separately without replacing an earlier initdb/start failure.
+            # Se informa por separado, sin sustituir un fallo anterior de initdb o del arranque.
             Write-Error "[$cleanupPhase] $($_.Exception.Message) Se conserva el directorio: $runDirectory" -ErrorAction Continue
             $cleanupFailed = $true
         }

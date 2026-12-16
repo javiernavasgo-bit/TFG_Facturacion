@@ -54,7 +54,7 @@ foreach ($check in $checks) {
     }
 }
 
-# PostgreSQL service detection; installation may exist without psql on PATH.
+# Detección del servicio PostgreSQL; puede estar instalado aunque psql no esté en PATH.
 try {
     $services = Get-Service -ErrorAction Stop | Where-Object { $_.Name -match 'postgres' -or $_.DisplayName -match 'postgres' }
     if ($services) {
@@ -78,7 +78,7 @@ if ($ef) {
     Add-Result 'EF Core CLI' 'NO INSTALADO/NO DETECTADO' '' 'Se instalará cuando el proyecto fije su versión de EF Core.'
 }
 
-# Git repository context, if run from inside one.
+# Contexto del repositorio Git, si el script se ejecuta dentro de uno.
 $gitRoot = $null
 try { $gitRoot = (& git rev-parse --show-toplevel 2>$null | Select-Object -First 1) } catch {}
 if ($gitRoot) {

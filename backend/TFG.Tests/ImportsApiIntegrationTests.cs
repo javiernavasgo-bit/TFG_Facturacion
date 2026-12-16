@@ -159,6 +159,12 @@ public sealed class ImportsApiIntegrationTests
         using var tamperedResponse = await client.SendAsync(tampered);
         Assert.Equal(HttpStatusCode.BadRequest, tamperedResponse.StatusCode);
         Assert.Equal(before, await factory.CountBatchesAsync(tenant.OrganizationId));
+        using var forgedActor = await CreateUploadRequestAsync(client, cookies,
+            Csv(Row("forged-actor")), "actor.csv", tenant.RuleVersionId);
+        ((MultipartFormDataContent)forgedActor.Content!).Add(new StringContent(Guid.NewGuid().ToString()), "InitiatedByUserId");
+        using var forgedActorResponse = await client.SendAsync(forgedActor);
+        Assert.Equal(HttpStatusCode.BadRequest, forgedActorResponse.StatusCode);
+        Assert.Equal(before, await factory.CountBatchesAsync(tenant.OrganizationId));
     }
 
     [Fact]
@@ -662,8 +668,8 @@ public sealed class ImportsApiIntegrationTests
         AddCookies(request, cookies);
         using var response = await client.SendAsync(request);
 
-        // Existing organization middleware maps authenticated users without an active
-        // membership to 401 for every protected route; the history endpoints preserve it.
+        // El middleware de organización existente responde con 401 en todas las rutas protegidas
+        // si el usuario autenticado no tiene una membresía activa; los endpoints del historial mantienen ese comportamiento.
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
     }
 
@@ -1021,6 +1027,7 @@ public sealed class ImportsApiIntegrationTests
                 Id = batchId,
                 OrganizationId = tenant.OrganizationId,
                 InitiatedByMembershipId = tenant.MembershipId,
+                InitiatedByUserId = tenant.UserId,
                 ReceivedAt = receivedAt,
                 CompletedAt = status is ImportBatchStatus.Completed or ImportBatchStatus.CompletedWithErrors
                     or ImportBatchStatus.StructuralRejected or ImportBatchStatus.Failed ? receivedAt.AddMinutes(1) : null,

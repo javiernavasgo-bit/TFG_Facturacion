@@ -2,7 +2,7 @@ namespace TFG.Application.Imports;
 
 public sealed record ImportInvoiceGroup(string OperationId, IReadOnlyList<ImportSourceRow> Rows);
 
-/// <summary>Groups a structurally valid file without changing row values or source order.</summary>
+/// <summary>Agrupa un archivo estructuralmente válido sin cambiar los valores de las filas ni su orden original.</summary>
 public static class InvoiceImportGrouper
 {
     public static IReadOnlyList<ImportInvoiceGroup> Group(ImportFileReadResult file)

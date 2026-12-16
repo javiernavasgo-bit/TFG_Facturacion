@@ -50,6 +50,13 @@ public class ApplicationDbContext
     public DbSet<ImportResult> ImportResults => Set<ImportResult>();
     public DbSet<ImportedInvoiceFingerprint> ImportedInvoiceFingerprints => Set<ImportedInvoiceFingerprint>();
 
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    {
+        base.OnConfiguring(optionsBuilder);
+        // Se añade después de los interceptores recibidos para sellar sus valores definitivos.
+        optionsBuilder.AddInterceptors(AuditIntegritySaveChangesInterceptor.Instance);
+    }
+
     protected override void OnModelCreating(ModelBuilder builder)
     {
         base.OnModelCreating(builder);

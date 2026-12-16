@@ -248,9 +248,9 @@ public sealed class AccountController : ControllerBase
             || HttpContext.Request.Headers.ContainsKey("X-Forwarded-For")
             || HttpContext.Request.Headers.ContainsKey("X-Real-IP");
 
-        // Forwarded headers are intentionally not trusted here. The API has
-        // no configured trusted-proxy list, and this development-only token
-        // endpoint must not infer the client address from caller-controlled data.
+        // No confiamos en las cabeceras de reenvío porque la API no tiene
+        // configurada una lista de proxies de confianza. Este endpoint de desarrollo
+        // no debe obtener la dirección IP de datos que el cliente pueda manipular.
         return _environment.IsDevelopment()
             && remoteAddress is not null
             && IPAddress.IsLoopback(remoteAddress)

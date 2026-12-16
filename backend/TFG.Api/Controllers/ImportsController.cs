@@ -56,8 +56,9 @@ public sealed class ImportsController(
         }
         catch (InvalidDataException)
         {
-            // Do not expose parser messages. A multipart section that exceeds its approved limit
-            // can fail before an ImportBatch can be created.
+            // No mostramos los mensajes internos del analizador de archivos.
+            // Si una sección multipart supera el límite permitido, el procesamiento
+            // puede fallar antes de que se cree el registro ImportBatch.
             return StatusCode(StatusCodes.Status413PayloadTooLarge, new { error = "file_or_multipart_limit_exceeded" });
         }
         catch (BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge)
@@ -76,6 +77,9 @@ public sealed class ImportsController(
             || !Guid.TryParse(versionValues.FirstOrDefault(), out var billingRuleVersionId)
             || billingRuleVersionId == Guid.Empty)
             return BadRequest(new { error = "billing_rule_version_id_required" });
+
+        if (form.ContainsKey("InitiatedByUserId"))
+            return BadRequest(new { error = "initiator_field_not_allowed" });
 
         ImportBatchOutcome outcome;
         try
